@@ -23,30 +23,25 @@ known peers if no notification arrives within 180 seconds.
 
 ## Security model
 
-This section describes the current code; a pending security change will make
-notification signatures mandatory. Read it as a status report, not a promise
-that unsigned traffic will keep working.
-
 - **What is signed.** Podping notifications carry an ed25519 signature and the
-  sender's public key. The watcher verifies the signature when printing and
-  reports `sig_status` as `VALID`, `UNSIGNED`, or `INVALID`.
-- **What is enforced today.** Acceptance is governed by
-  `TRUSTED_PUBLISHERS_FILE`: a non-empty file accepts only senders whose
-  pubkey appears in it; a missing or empty file disables the sender filter and
-  accepts any sender. Signature validity is reported but is **not yet a gate**
-  for acceptance — do not treat the current build as a signature-enforcing
-  relay.
-- **Pending trust policy (#28).** The security workstream is changing this:
-  valid signatures become mandatory for acceptance, and the only opt-out is an
-  explicit `--allow-untrusted` / `ALLOW_UNTRUSTED` flag (default off). That
-  flag does not exist in this revision, so it will be documented as part of
-  the merged security change; once it lands, unsigned traffic is rejected
-  unless the operator deliberately sets it.
+  sender's public key. The watcher verifies every notification and drops
+  missing or invalid signatures before printing, streaming, archiving, or
+  counting it. There is no unsigned mode.
+- **Publisher allowlist.** A non-empty `TRUSTED_PUBLISHERS_FILE` accepts only
+  senders whose pubkey appears in it (hex comparison is case-insensitive). A
+  missing, unreadable, or malformed trust file aborts startup; an existing but
+  empty file starts in **deny-all** mode, logs a warning, and accepts no
+  notifications until it is populated.
+- **Untrusted opt-out.** `--allow-untrusted` / `ALLOW_UNTRUSTED` (default off)
+  bypasses only the publisher allowlist: any sender with a valid ed25519
+  signature is accepted, and a missing/unusable trust file no longer prevents
+  startup. It never accepts unsigned notifications. Use it deliberately, not
+  as a default.
 - **Trust propagation.** `PeerEndorse` messages are signed by the sender's
   node key and are only acted on when the sender is already trusted. They can
-  add publisher keys, which are persisted back to the trusted-publishers file.
-  `PeerSuggest` topology hints are only accepted from `TRUSTED_MONITORS_FILE`
-  and must be signed and recent.
+  add publisher keys, which are persisted atomically back to the
+  trusted-publishers file. `PeerSuggest` topology hints are only accepted from
+  `TRUSTED_MONITORS_FILE` and must be signed and recent.
 - **Node identity.** Node keys are created with mode `0600`. The
   `gossip_listener_node.key` checked into this repository is a public,
   test-only sample; the watcher warns when it uses that path. Set
@@ -75,6 +70,12 @@ The image runs as UID/GID 1000 and owns `/data` and
 `/opt/podping-gossipwatcher`. Mount persistent state under `/data/gossip` (as
 above) so the node key, known peers, trust lists, and archive survive
 container replacement.
+
+The trusted-publishers file is required: if
+`/data/gossip/trusted_publishers.txt` does not exist, startup fails. Populate
+it with the publisher keys you trust, or add `-e ALLOW_UNTRUSTED=true` to
+accept any sender with a valid ed25519 signature while you bootstrap (unsigned
+notifications are still rejected). An existing but empty file means deny-all.
 
 ## Consuming the output
 
@@ -197,7 +198,7 @@ for the full options list (`-h/--help`, `-v/-V/--version`).
 | `BOOTSTRAP_PEER_IDS` | `--bootstrap-peer-ids` | 5 podping.cloud writer nodes | Comma-separated iroh node IDs to join directly. Set to an empty string to rely solely on `KNOWN_PEERS_FILE` and inbound connections |
 | `IROH_NODE_KEY_FILE` | `--iroh-node-key-file` | `gossip_listener_node.key` | Iroh transport key (created with mode `0600` if missing) |
 | `KNOWN_PEERS_FILE` | `--known-peers-file` | `gossip_listener_known_peers.txt` | Learned-peer cache for fast restarts (max 15) |
-| `TRUSTED_PUBLISHERS_FILE` | `--trusted-publishers-file` | `trusted_publishers.txt` | ed25519 pubkeys whose notifications are accepted; empty/missing accepts all senders |
+| `TRUSTED_PUBLISHERS_FILE` | `--trusted-publishers-file` | `trusted_publishers.txt` | ed25519 pubkeys allowed to publish; missing/unreadable/malformed aborts startup unless `ALLOW_UNTRUSTED`, empty file means deny-all |
 | `TRUSTED_MONITORS_FILE` | `--trusted-monitors-file` | `trusted_monitors.txt` | Pubkeys allowed to send swarm-management (`peer_suggest`) messages |
 | `PEER_ANNOUNCE_INTERVAL` | `--peer-announce-interval` | `300` | Seconds between self-announcements (`0` disables) |
 | `PEER_ENDORSE_INTERVAL` | `--peer-endorse-interval` | `45` | Seconds between trust endorsements (`0` disables) |
@@ -209,7 +210,7 @@ for the full options list (`-h/--help`, `-v/-V/--version`).
 | `SSE_ENABLED` | `--sse-enabled` (alias `--sse`) | `false` | Serve notifications as SSE |
 | `SSE_BIND_ADDR` | `--sse-bind-addr` | `0.0.0.0:8089` | SSE listen address (invalid values abort startup) |
 | `SSE_BUFFER_SIZE` | `--sse-buffer-size` | `1000` | Replay-ring size, `1`–`10000` |
-| `ALLOW_UNTRUSTED` | `--allow-untrusted` | `false` | **Pending security PR #28:** explicit opt-out from mandatory signature enforcement. Not present in this revision |
+| `ALLOW_UNTRUSTED` | `--allow-untrusted` | `false` | Accept any sender with a valid ed25519 signature (never unsigned) and allow startup without a usable trust file |
 | `NODE_FRIENDLY_NAME` | `--node-friendly-name` | (unset) | Human-readable name shown to the rest of the swarm |
 | `TRACE_FD3` | `--trace-fd3` | (off) | Send tracing output to file descriptor 3 instead of stderr |
 | `GOSSIP_KEY_SEED` | (env only) | (unset) | Derive the node key deterministically from an operator secret instead of reading a key file |

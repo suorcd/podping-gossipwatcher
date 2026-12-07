@@ -85,6 +85,10 @@ Important validation behavior:
   startup continues; an invalid address or an in-use port aborts the process.
 - `ISOLATION_CHECK_INTERVAL` / `ISOLATION_MIN_UNIQUE_PEERS`: `0` disables the
   isolation detector.
+- `ALLOW_UNTRUSTED` / `--allow-untrusted` bypasses only the publisher
+  allowlist; ed25519 signatures are always mandatory. A missing/unreadable/
+  malformed trusted-publishers file aborts startup unless this flag is set;
+  an existing empty file means deny-all.
 - `PODPING_MEMWATCH=off` disables the memory watchdog; thresholds can be
   overridden with `PODPING_MEM_SOFT_MB` / `PODPING_MEM_HARD_MB`.
 - New node keys are created with mode `0600`. The committed
@@ -97,10 +101,11 @@ Important validation behavior:
   spawn receive/announce/endorse/watchdog/reconnect tasks, then wait for
   Ctrl-C. Reconnect replaces the gossip actor and receive task; a generation
   counter stops stale receive tasks.
-- Notifications are accepted according to the trusted-publishers allowlist,
-  archived if enabled, and published to the SSE bus. Signature status is
-  reported in `sig_status`; signature enforcement is owned by the security
-  workstream — do not change acceptance or trust semantics here.
+- Notifications are accepted only after signature validation and the
+  trusted-publishers allowlist check (unless `--allow-untrusted` bypasses the
+  allowlist); accepted notifications are archived if enabled and published to
+  the SSE bus. Signature/trust acceptance is owned by the security workstream
+  — do not change those semantics here.
 - `sse.rs` keeps a bounded replay ring. `subscribe()` snapshots the ring and
   registers the live broadcast receiver under the same lock, so replay and
   live delivery cannot gap or duplicate. Slow subscribers get `event: lagged`
