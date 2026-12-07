@@ -235,14 +235,14 @@ may log `[MEMWATCH]` and restart itself without the container restarting.
 
 ### Catch-up and archive notes
 
-Archive storage and catch-up internals are owned by a separate workstream.
-Catch-up fetches bounded pages ordered by notification time (with a hard page
-cap) and makes one attempt shortly after startup; it does not yet retry with
-backoff, so a slow startup can leave a gap until the next restart. Archive-sync
-responses are paginated and size-capped, and concurrent sync serving is
-limited. `ARCHIVE_RETENTION_DAYS` (default `0`, disabled) deletes older archived
-rows at startup and every 6 hours. `ARCHIVE_PATH` open failures log a warning
-and continue without an archive rather than aborting startup.
+Catch-up fetches bounded pages (1,000 rows per page) ordered by notification
+time, with a one-hour overlap to tolerate ordinary clock skew and late rows.
+If no archive-sync peer is reachable, startup retries up to five times with
+exponential backoff (5s, 10s, 20s, 40s, 80s). Archive-sync responses are
+paginated and size-capped, and concurrent sync serving is limited.
+`ARCHIVE_RETENTION_DAYS` (default `0`, disabled) deletes older archived rows at
+startup and every 6 hours. `ARCHIVE_PATH` open failures log a warning and
+continue without an archive rather than aborting startup.
 
 `SIGTERM` (Docker/Kubernetes/systemd) and Ctrl-C both trigger graceful
 shutdown; endpoint close is bounded so a stuck connection cannot hold the
