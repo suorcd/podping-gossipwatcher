@@ -75,6 +75,9 @@ const ARCHIVE_SYNC_STREAM_TIMEOUT_SECS: u64 = 120;
 const ARCHIVE_SYNC_IDLE_TIMEOUT_SECS: u64 = 30;
 const ARCHIVE_SYNC_OFFSET_PROBE_MILLIS: u64 = 250;
 const CATCHUP_MAX_PAGES: u32 = 1_000;
+const CATCHUP_RETRY_ATTEMPTS: u32 = 5;
+const CATCHUP_RETRY_BASE_SECS: u64 = 5;
+const CATCHUP_RETRY_MAX_SECS: u64 = 300;
 // Re-fetch a small tail of history on every restart. Catch-up is ordered by
 // publisher-supplied notification timestamps, so a peer whose clock is behind
 // ours (or a late-arriving row) could otherwise fall below the local cursor and
@@ -769,7 +772,8 @@ async fn run_catchup(
     last_notification_time: &Arc<AtomicU64>,
     db: &Option<Arc<Mutex<archive::Archive>>>,
     sse_bus: &Option<Arc<sse::SseBus>>,
-) {
+    wait_for_neighbor: bool,
+) -> bool {
     println!("\x1b[36m[CATCHUP] Starting catch-up from {}s ago\x1b[0m",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(since));
 
@@ -804,8 +808,9 @@ async fn run_catchup(
         }
     }
 
-    // Fallback: wait for first NeighborUp
-    if conn.is_none() {
+    // Fallback: wait for first NeighborUp. Only the first attempt waits; a
+    // retry should fail fast and let the backoff schedule the next attempt.
+    if conn.is_none() && wait_for_neighbor {
         println!("\x1b[33m[CATCHUP] No known peers responded, waiting for NeighborUp...\x1b[0m");
         match tokio::time::timeout(
             std::time::Duration::from_secs(120),
@@ -833,8 +838,8 @@ async fn run_catchup(
     let conn = match conn {
         Some(c) => c,
         None => {
-            println!("\x1b[35m[CATCHUP] Catch-up failed — continuing with live-only mode\x1b[0m");
-            return;
+            println!("\x1b[35m[CATCHUP] No archive-sync peer available for this attempt.\x1b[0m");
+            return false;
         }
     };
 
@@ -1072,6 +1077,7 @@ async fn run_catchup(
             b"catchup incomplete".as_slice()
         },
     );
+    true
 }
 
 //Main ---------------------------------------------------------------------------------------------
@@ -2051,19 +2057,41 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         let tx_arc = Arc::new(Mutex::new(Some(neighbor_tx)));
 
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            run_catchup(
-                &catchup_endpoint,
-                since,
-                &catchup_peers_file,
-                &catchup_bootstrap_str,
-                &mut neighbor_rx,
-                &catchup_trusted,
-                catchup_allow_untrusted,
-                &catchup_last,
-                &catchup_db,
-                &catchup_sse_bus,
-            ).await;
+            let mut delay = CATCHUP_RETRY_BASE_SECS;
+            for attempt in 1..=CATCHUP_RETRY_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                let connected = run_catchup(
+                    &catchup_endpoint,
+                    since,
+                    &catchup_peers_file,
+                    &catchup_bootstrap_str,
+                    &mut neighbor_rx,
+                    &catchup_trusted,
+                    catchup_allow_untrusted,
+                    &catchup_last,
+                    &catchup_db,
+                    &catchup_sse_bus,
+                    attempt == 1,
+                ).await;
+                if connected {
+                    break;
+                }
+                if attempt == CATCHUP_RETRY_ATTEMPTS {
+                    eprintln!(
+                        "\x1b[33m[CATCHUP] No archive-sync peer after {} attempts; continuing with live-only mode.\x1b[0m",
+                        CATCHUP_RETRY_ATTEMPTS
+                    );
+                    break;
+                }
+                let next_delay = delay.saturating_mul(2).min(CATCHUP_RETRY_MAX_SECS);
+                eprintln!(
+                    "\x1b[33m[CATCHUP] Attempt {}/{} made no connection; retrying in {}s.\x1b[0m",
+                    attempt,
+                    CATCHUP_RETRY_ATTEMPTS,
+                    next_delay
+                );
+                delay = next_delay;
+            }
         });
 
         tx_arc
@@ -2230,11 +2258,15 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                         Some(s) => s.clone(),
                         None => return,
                     };
+                    // Trust-file keys are normalised to lowercase. Normalise the
+                    // signed sender for lookup too, so an uppercase-but-valid
+                    // endorser is not rejected.
+                    let sender_key = normalize_trusted_key(&sender).unwrap_or_else(|| sender.clone());
 
                     // Check if the endorser is trusted
                     let is_trusted = {
                         let tp = trusted_publishers.read().unwrap();
-                        tp.contains(&sender)
+                        tp.contains(&sender_key)
                     };
 
                     if !is_trusted {
@@ -2249,7 +2281,7 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                             let mut names = peer_names.write().unwrap();
                             // Store under both sender pubkey (for notification display)
                             // and node_id (for peer table consistency)
-                            let mut changed = upsert_peer_name(&mut names, &sender, &sanitized, now);
+                            let mut changed = upsert_peer_name(&mut names, &sender_key, &sanitized, now);
                             if let Ok(node_id) = announce.node_id.parse::<iroh::EndpointId>() {
                                 changed |= upsert_peer_name(&mut names, &node_id.to_string(), &sanitized, now);
                             }
@@ -3134,6 +3166,38 @@ fn save_peer_if_new(path: &str, node_id: &iroh::EndpointId, my_node_id: &iroh::E
     }
 }
 
+/// Best-effort tighten an existing node-key file to owner-only permissions.
+/// New keys are written with 0600 directly; this covers keys created by older
+/// versions or copied in with a permissive mode.
+#[cfg(unix)]
+fn harden_node_key_permissions(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(metadata) = fs::metadata(path) else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 == 0 {
+        return;
+    }
+    match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        Ok(()) => eprintln!(
+            "\x1b[33m[WARN] Tightened node key permissions on {} from {:o} to 0600\x1b[0m",
+            path, mode
+        ),
+        Err(e) => eprintln!(
+            "\x1b[33m[WARN] Node key {} has mode {:o} and could not be tightened to 0600: {}\x1b[0m",
+            path, mode, e
+        ),
+    }
+}
+
+#[cfg(not(unix))]
+fn harden_node_key_permissions(_path: &str) {}
+
 //Load a persistent iroh node key from `path` or generate a new one and save it
 //So we can be the same node identity every time
 fn load_or_create_node_key(path: &str) -> anyhow::Result<SecretKey> {
@@ -3146,6 +3210,7 @@ fn load_or_create_node_key(path: &str) -> anyhow::Result<SecretKey> {
                 path
             );
         }
+        harden_node_key_permissions(path);
         let raw = fs::read(path)?;
         // Try string-based parse first (backward compat with iroh 0.32 format)
         if let Ok(s) = std::str::from_utf8(&raw) {
@@ -3711,6 +3776,22 @@ mod tests {
         assert_eq!(key.to_bytes(), reloaded.to_bytes());
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn existing_node_key_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_test_dir("existing-key-mode");
+        let path = dir.join("node.key");
+        fs::write(&path, [0u8; 32]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        harden_node_key_permissions(&path_str(&path));
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     // --- security regression helpers -------------------------------------------------------------

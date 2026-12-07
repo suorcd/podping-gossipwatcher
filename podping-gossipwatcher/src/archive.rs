@@ -3,9 +3,11 @@ use std::error::Error;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of rows a single catch-up page may contain. This bounds the
-/// memory the archive-sync server materialises for one request. Clients that
-/// need more history repeat the request with an offset (see main.rs).
-pub const MAX_ARCHIVE_PAGE_SIZE: usize = 10_000;
+/// memory the archive-sync server materialises for one request. At the 64 KiB
+/// per-message cap, 1,000 rows is at most ~64 MiB even in the worst case, which
+/// keeps a single page from exhausting a small node. Clients that need more
+/// history repeat the request with an offset (see main.rs).
+pub const MAX_ARCHIVE_PAGE_SIZE: usize = 1_000;
 
 /// Live gossip messages are capped at 64 KiB. Archive rows larger than this are
 /// legacy junk (from the old 10 MB catch-up limit) and are never served.
