@@ -10,6 +10,12 @@ permissions:
   contents: write
   packages: write
 
+# Serialize runs of the same ref (including retries of the same tag) so two
+# release jobs cannot race to create the same GitHub release or image tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # ==========================================
   # PHASE 0: Determine Version Context
@@ -28,14 +34,7 @@ jobs:
       - name: Extract Version
         id: get_version
         run: |
-          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
-            PARSED_VERSION=$(grep '^version' podping-gossipwatcher/Cargo.toml | head -1 | cut -d '"' -f 2)
-            echo "VERSION=v${PARSED_VERSION}" >> $GITHUB_OUTPUT
-            echo "IS_RELEASE=true" >> $GITHUB_OUTPUT
-            echo "IS_PRERELEASE=false" >> $GITHUB_OUTPUT
-            echo "Building main. Extracted version: v${PARSED_VERSION}"
-
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             echo "VERSION=${{ github.ref_name }}" >> $GITHUB_OUTPUT
             echo "IS_RELEASE=true" >> $GITHUB_OUTPUT
             if [[ "${{ github.ref_name }}" =~ alpha|beta|rc ]]; then
@@ -206,7 +205,7 @@ jobs:
           images: ${{ steps.registries.outputs.images }}
           tags: |
             type=ref,event=tag
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && needs.prepare.outputs.is_prerelease != 'true' }}
             type=raw,value=${{ needs.prepare.outputs.app_version }},enable=${{ needs.prepare.outputs.is_release == 'true' }}
 
       - name: Build and push
