@@ -1357,7 +1357,8 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     let neighbor_count = Arc::new(AtomicU32::new(0));
     let neighbor_ids: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
     let unique_sources: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let last_seq_per_sender: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let last_seq_per_sender: Arc<Mutex<HashMap<String, SenderSequence>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let start_instant = std::time::Instant::now();
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let reconnect_requested = Arc::new(AtomicBool::new(false));
@@ -2122,7 +2123,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
 }
 
 //Incoming Iroh gossip event handler
-fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_tx: &Option<tokio::sync::broadcast::Sender<String>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, u64>>>, unique_sources: &Arc<Mutex<HashSet<String>>>, allow_untrusted: bool) {
+fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_tx: &Option<tokio::sync::broadcast::Sender<String>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, SenderSequence>>>, unique_sources: &Arc<Mutex<HashSet<String>>>, allow_untrusted: bool) {
     match event {
         Event::Received(msg) => {
             let raw = &msg.content[..];
@@ -2178,10 +2179,11 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                                 }
                             }
                         }
+                        let evicted = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
                         if pruned > 0 {
                             println!("\x1b[36m[PEERS] Aged out {} peer(s) not heard from in {}s\x1b[0m", pruned, PEER_NAME_TTL_SECS);
                         }
-                        if changed || pruned > 0 {
+                        if changed || pruned > 0 || evicted > 0 {
                             print_peer_table(&names);
                         }
                     }
@@ -2226,30 +2228,27 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                             if let Ok(node_id) = announce.node_id.parse::<iroh::EndpointId>() {
                                 changed |= upsert_peer_name(&mut names, &node_id.to_string(), &sanitized, now);
                             }
-                            if changed {
+                            let evicted = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
+                            if changed || evicted > 0 {
                                 print_peer_table(&names);
                             }
                         }
                     }
 
-                    // Add endorsed keys
+                    // Add endorsed keys. A single message may contribute only a
+                    // bounded number of keys, every key must be a 32-byte hex
+                    // pubkey, and the network-fed trust set has a hard ceiling.
                     if let Some(ref node_list) = announce.node_list {
-                        let mut added = 0;
-                        {
+                        let (added, rejected) = {
                             let mut tp = trusted_publishers.write().unwrap();
-                            for key in node_list {
-                                let Some(key) = normalize_trusted_key(key) else {
-                                    eprintln!(
-                                        "\x1b[35m[WARN] PeerEndorse from {} contained an invalid key, ignoring\x1b[0m",
-                                        sender_prefix(&sender)
-                                    );
-                                    continue;
-                                };
-                                if tp.insert(key.clone()) {
-                                    added += 1;
-                                    println!("\x1b[32m[ENDORSE] Added trusted publisher {} (endorsed by {})\x1b[0m", sender_prefix(&key), sender_prefix(&sender));
-                                }
-                            }
+                            apply_endorsements(&mut tp, node_list)
+                        };
+                        if rejected > 0 {
+                            eprintln!(
+                                "\x1b[33m[ENDORSE] Ignored {} invalid or over-cap endorsed key(s) from {}\x1b[0m",
+                                rejected,
+                                sender_prefix(&sender)
+                            );
                         }
                         if added > 0 {
                             let tp = trusted_publishers.read().unwrap();
@@ -2287,19 +2286,20 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                         // Sequence gap detection
                         if let Some(seq) = notif.seq {
                             let mut last_seqs = last_seq_per_sender.lock().unwrap();
-                            if let Some(&last) = last_seqs.get(&notif.sender) {
-                                if seq > last + 1 {
-                                    let missed = seq - last - 1;
-                                    eprintln!(
-                                        "\x1b[1;33m[SEQ] Gap from {}: expected seq {}, got {} (missed {})\x1b[0m",
-                                        sender_prefix(&notif.sender),
-                                        last + 1,
-                                        seq,
-                                        missed
-                                    );
-                                }
+                            if let Some((last, missed)) = record_sender_sequence(
+                                &mut last_seqs,
+                                &notif.sender,
+                                seq,
+                                now,
+                            ) {
+                                eprintln!(
+                                    "\x1b[1;33m[SEQ] Gap from {}: expected seq {}, got {} (missed {})\x1b[0m",
+                                    sender_prefix(&notif.sender),
+                                    last + 1,
+                                    seq,
+                                    missed
+                                );
                             }
-                            last_seqs.insert(notif.sender.clone(), seq);
                         }
                         let sender_display = {
                             let names = peer_names.read().unwrap();
@@ -2485,13 +2485,64 @@ fn sanitize_friendly_name(name: &str) -> String {
     sanitize_remote_display_capped(name, 64).trim().to_string()
 }
 
+// Peer names arrive from the network, so the table is both capped and
+// rate-limited: a peer rotating identities cannot produce O(N^2) log volume.
+static LAST_PEER_TABLE_PRINT: Mutex<Option<Instant>> = Mutex::new(None);
+static SUPPRESSED_PEER_TABLE_PRINTS: AtomicU64 = AtomicU64::new(0);
+
 fn print_peer_table(names: &HashMap<String, PeerNameEntry>) {
-    println!("\x1b[36m--- Known peers ({}) ---\x1b[0m", names.len());
-    for (key, entry) in names {
-        let short_key = sanitize_remote_display_capped(key, 16);
-        println!("\x1b[36m  \"{}\"  -> {}...\x1b[0m", entry.name, short_key);
+    let now = Instant::now();
+    let mut last = LAST_PEER_TABLE_PRINT.lock().unwrap();
+    if let Some(previous) = *last {
+        if now.duration_since(previous)
+            < std::time::Duration::from_secs(PEER_TABLE_PRINT_INTERVAL_SECS)
+        {
+            SUPPRESSED_PEER_TABLE_PRINTS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
-    println!("\x1b[36m---\x1b[0m");
+    *last = Some(now);
+    let suppressed = SUPPRESSED_PEER_TABLE_PRINTS.swap(0, Ordering::Relaxed);
+    print!("{}", format_peer_table(names, suppressed));
+}
+
+/// Format at most PEER_TABLE_MAX_ROWS entries (newest first) so log output is
+/// O(1) in the number of known peers.
+fn format_peer_table(names: &HashMap<String, PeerNameEntry>, suppressed: u64) -> String {
+    let mut entries: Vec<(&String, &PeerNameEntry)> = names.iter().collect();
+    entries.sort_by(|a, b| {
+        b.1.last_seen
+            .cmp(&a.1.last_seen)
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let shown = entries.len().min(PEER_TABLE_MAX_ROWS);
+
+    let mut out = format!(
+        "\x1b[36m--- Known peers ({}; showing {}) ---\x1b[0m\n",
+        names.len(),
+        shown
+    );
+    for (key, entry) in entries.iter().take(shown) {
+        let short_key = sanitize_remote_display_capped(key, 16);
+        out.push_str(&format!(
+            "\x1b[36m  \"{}\"  -> {}...\x1b[0m\n",
+            entry.name, short_key
+        ));
+    }
+    if entries.len() > shown {
+        out.push_str(&format!(
+            "\x1b[36m  ... and {} more\x1b[0m\n",
+            entries.len() - shown
+        ));
+    }
+    if suppressed > 0 {
+        out.push_str(&format!(
+            "\x1b[90m  ({} table update(s) suppressed in the last {}s)\x1b[0m\n",
+            suppressed, PEER_TABLE_PRINT_INTERVAL_SECS
+        ));
+    }
+    out.push_str("\x1b[36m---\x1b[0m\n");
+    out
 }
 
 // Compare two semver-style version strings (e.g. "0.1.4").
@@ -2755,6 +2806,15 @@ async fn join_peers_timeout(
     }
 }
 
+// Network-fed state bounds. These maps are reachable by any gossip peer.
+const MAX_PEER_NAMES: usize = 512;
+const PEER_TABLE_MAX_ROWS: usize = 20;
+const PEER_TABLE_PRINT_INTERVAL_SECS: u64 = 30;
+const MAX_TRACKED_SEQUENCE_SENDERS: usize = 1024;
+const SEQUENCE_TRACKER_TTL_SECS: u64 = 3600;
+const MAX_ENDORSED_KEYS_PER_MESSAGE: usize = 32;
+const MAX_NETWORK_TRUSTED_PUBLISHERS: usize = 4096;
+
 /// A peer's display name plus when we last heard an announce/endorse naming it.
 /// Entries silent for longer than PEER_NAME_TTL_SECS are aged out so ephemeral
 /// node identities (e.g. containers without a persistent key) don't accumulate.
@@ -2779,6 +2839,118 @@ fn upsert_peer_name(names: &mut HashMap<String, PeerNameEntry>, key: &str, name:
     let changed = names.get(key).is_none_or(|e| e.name != name);
     names.insert(key.to_string(), PeerNameEntry { name: name.to_string(), last_seen: now });
     changed
+}
+
+/// Keep the peer-name map bounded under identity churn. Oldest `last_seen`
+/// entries are evicted first. Returns how many entries were removed.
+fn enforce_peer_name_cap(names: &mut HashMap<String, PeerNameEntry>, max: usize) -> usize {
+    if names.len() <= max {
+        return 0;
+    }
+    let mut by_age: Vec<(String, u64)> = names
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.last_seen))
+        .collect();
+    by_age.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let to_remove = names.len() - max;
+    for (key, _) in by_age.into_iter().take(to_remove) {
+        names.remove(&key);
+    }
+    to_remove
+}
+
+/// Per-sender gossip sequence state used for gap detection. Bounded and
+/// TTL-pruned because senders are network-fed.
+#[derive(Debug, Clone, Copy)]
+struct SenderSequence {
+    seq: u64,
+    last_seen: u64,
+}
+
+/// Record a sender's sequence number, returning `(previous_seq, missed)` when
+/// the new sequence skips ahead. Evicts the oldest senders when the map is at
+/// its cap; stale entries are pruned first.
+fn record_sender_sequence(
+    seqs: &mut HashMap<String, SenderSequence>,
+    sender: &str,
+    seq: u64,
+    now: u64,
+) -> Option<(u64, u64)> {
+    if !seqs.contains_key(sender) && seqs.len() >= MAX_TRACKED_SEQUENCE_SENDERS {
+        seqs.retain(|_, e| now.saturating_sub(e.last_seen) <= SEQUENCE_TRACKER_TTL_SECS);
+        while seqs.len() >= MAX_TRACKED_SEQUENCE_SENDERS {
+            let oldest = seqs
+                .iter()
+                .min_by(|a, b| {
+                    a.1.last_seen
+                        .cmp(&b.1.last_seen)
+                        .then_with(|| a.0.cmp(b.0))
+                })
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    seqs.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    let gap = seqs.get(sender).and_then(|previous| {
+        if seq > previous.seq.saturating_add(1) {
+            Some((previous.seq, seq - previous.seq - 1))
+        } else {
+            None
+        }
+    });
+
+    seqs.insert(
+        sender.to_string(),
+        SenderSequence {
+            seq,
+            last_seen: now,
+        },
+    );
+    gap
+}
+
+/// A trusted-publisher key must be a 32-byte ed25519 public key in hex.
+#[cfg(test)]
+fn is_valid_pubkey_hex(key: &str) -> bool {
+    normalize_trusted_key(key).is_some()
+}
+
+/// Apply keys from one PeerEndorse. Returns `(added, rejected)`. Keys are
+/// validated before insertion, a single message may add at most
+/// MAX_ENDORSED_KEYS_PER_MESSAGE, and the network-fed set is capped at
+/// MAX_NETWORK_TRUSTED_PUBLISHERS (operator-provided file entries are not
+/// discarded).
+fn apply_endorsements(tp: &mut HashSet<String>, node_list: &[String]) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut accepted_from_message = 0usize;
+    let mut rejected = 0usize;
+
+    for key in node_list {
+        let Some(key) = normalize_trusted_key(key) else {
+            rejected += 1;
+            continue;
+        };
+        if tp.contains(&key) {
+            continue;
+        }
+        if accepted_from_message >= MAX_ENDORSED_KEYS_PER_MESSAGE
+            || tp.len() >= MAX_NETWORK_TRUSTED_PUBLISHERS
+        {
+            rejected += 1;
+            continue;
+        }
+        tp.insert(key);
+        added += 1;
+        accepted_from_message += 1;
+    }
+
+    (added, rejected)
 }
 
 /// LRU update of the known-peers list: a re-sighted peer moves to the end, a new
@@ -2933,7 +3105,7 @@ fn spawn_receive_task(
     neighbor_count: Arc<AtomicU32>,
     neighbor_ids: Arc<RwLock<HashSet<String>>>,
     unique_sources: Arc<Mutex<HashSet<String>>>,
-    last_seq_per_sender: Arc<Mutex<HashMap<String, u64>>>,
+    last_seq_per_sender: Arc<Mutex<HashMap<String, SenderSequence>>>,
     trusted_monitors: Arc<RwLock<HashSet<String>>>,
     shared_sender: Arc<tokio::sync::RwLock<GossipSender>>,
 ) {
@@ -3151,6 +3323,124 @@ mod tests {
         upsert_peer_name(&mut names, "k", "alice", 100);
         upsert_peer_name(&mut names, "k", "alice", 500);
         assert_eq!(names.get("k").unwrap().last_seen, 500);
+    }
+
+    #[test]
+    fn peer_name_cap_evicts_oldest_entries() {
+        let mut names = HashMap::new();
+        for i in 0..(MAX_PEER_NAMES + 10) {
+            upsert_peer_name(&mut names, &format!("k{i:04}"), "peer", i as u64);
+        }
+
+        let removed = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
+        assert_eq!(removed, 10);
+        assert_eq!(names.len(), MAX_PEER_NAMES);
+        for i in 0..10 {
+            assert!(!names.contains_key(&format!("k{i:04}")));
+        }
+        assert!(names.contains_key("k0010"));
+    }
+
+    #[test]
+    fn peer_table_format_is_bounded_and_summarises() {
+        let mut names = HashMap::new();
+        for i in 0..100 {
+            names.insert(
+                format!("k{i:04}"),
+                PeerNameEntry {
+                    name: format!("peer-{i}"),
+                    last_seen: i as u64,
+                },
+            );
+        }
+
+        let out = format_peer_table(&names, 7);
+        assert!(out.contains("Known peers (100; showing 20)"));
+        assert!(out.contains("... and 80 more"));
+        assert!(out.contains("7 table update(s) suppressed"));
+        assert_eq!(out.matches("  -> ").count(), PEER_TABLE_MAX_ROWS);
+    }
+
+    #[test]
+    fn sequence_tracker_detects_gaps_and_evicts_over_cap() {
+        let mut seqs = HashMap::new();
+        assert_eq!(record_sender_sequence(&mut seqs, "a", 1, 100), None);
+        assert_eq!(
+            record_sender_sequence(&mut seqs, "a", 3, 101),
+            Some((1, 1))
+        );
+
+        for i in 0..MAX_TRACKED_SEQUENCE_SENDERS {
+            record_sender_sequence(&mut seqs, &format!("s{i}"), 1, 200);
+        }
+        assert_eq!(seqs.len(), MAX_TRACKED_SEQUENCE_SENDERS);
+        assert!(!seqs.contains_key("a"), "oldest sender should be evicted");
+    }
+
+    #[test]
+    fn sequence_tracker_prunes_stale_senders_under_pressure() {
+        let mut seqs = HashMap::new();
+        for i in 0..MAX_TRACKED_SEQUENCE_SENDERS {
+            record_sender_sequence(&mut seqs, &format!("s{i}"), 1, 100);
+        }
+        record_sender_sequence(
+            &mut seqs,
+            "new",
+            1,
+            100 + SEQUENCE_TRACKER_TTL_SECS + 1,
+        );
+        assert_eq!(seqs.len(), 1);
+        assert!(seqs.contains_key("new"));
+    }
+
+    #[test]
+    fn pubkey_validation_requires_32_byte_hex() {
+        assert!(is_valid_pubkey_hex(&"ab".repeat(32)));
+        assert!(is_valid_pubkey_hex(&"AB".repeat(32)));
+        assert!(!is_valid_pubkey_hex(&"ab".repeat(31)));
+        assert!(!is_valid_pubkey_hex(&"ab".repeat(33)));
+        assert!(!is_valid_pubkey_hex(&"zz".repeat(32)));
+        assert!(!is_valid_pubkey_hex(""));
+    }
+
+    #[test]
+    fn endorsements_cap_per_message() {
+        let mut tp = HashSet::new();
+        let list: Vec<String> = (0..50).map(|i| format!("{:064x}", i + 1)).collect();
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, MAX_ENDORSED_KEYS_PER_MESSAGE);
+        assert_eq!(rejected, 50 - MAX_ENDORSED_KEYS_PER_MESSAGE);
+        assert_eq!(tp.len(), MAX_ENDORSED_KEYS_PER_MESSAGE);
+    }
+
+    #[test]
+    fn endorsements_reject_invalid_keys() {
+        let mut tp = HashSet::new();
+        let list = vec![
+            "zz".repeat(32),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "ab".repeat(32),
+        ];
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, 1);
+        assert_eq!(rejected, 3);
+        assert_eq!(tp.len(), 1);
+    }
+
+    #[test]
+    fn endorsements_respect_total_trust_cap() {
+        let mut tp: HashSet<String> = (0..MAX_NETWORK_TRUSTED_PUBLISHERS)
+            .map(|i| format!("{:064x}", i + 1))
+            .collect();
+        let list = vec![format!("{:064x}", MAX_NETWORK_TRUSTED_PUBLISHERS + 1)];
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, 0);
+        assert_eq!(rejected, 1);
+        assert_eq!(tp.len(), MAX_NETWORK_TRUSTED_PUBLISHERS);
     }
 
     #[test]
