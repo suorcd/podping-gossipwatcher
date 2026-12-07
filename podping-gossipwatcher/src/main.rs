@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::io::Write;
 use std::os::unix::io::FromRawFd;
 use clap::{CommandFactory, Parser};
@@ -19,7 +19,7 @@ use iroh::SecretKey;
 use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
 use iroh_gossip::net::Gossip;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 const TOPIC_STRING: &str = "gossipping/v1/all";
 // First 32 bytes of SHA-512(TOPIC_STRING) — the same derivation dtt's
@@ -64,6 +64,24 @@ const ARCHIVE_SYNC_ALPN: &[u8] = b"/podping-archive-sync/1";
 const DEFAULT_SSE_BIND_ADDR: &str = "0.0.0.0:8089";
 const DEFAULT_SSE_BUFFER_SIZE: usize = 1000;
 
+// Archive-sync resource bounds. Live gossip messages are capped at 64 KiB;
+// catch-up must never accept more than that, and each request returns at most
+// one bounded page so a large archive cannot be materialised in one go.
+const MAX_GOSSIP_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_ARCHIVE_SYNC: usize = 4;
+const ARCHIVE_SYNC_PAGE_SIZE: usize = archive::MAX_ARCHIVE_PAGE_SIZE;
+const ARCHIVE_SYNC_IO_TIMEOUT_SECS: u64 = 15;
+const ARCHIVE_SYNC_STREAM_TIMEOUT_SECS: u64 = 120;
+const ARCHIVE_SYNC_IDLE_TIMEOUT_SECS: u64 = 30;
+const ARCHIVE_SYNC_OFFSET_PROBE_MILLIS: u64 = 250;
+const CATCHUP_MAX_PAGES: u32 = 1_000;
+// Re-fetch a small tail of history on every restart. Catch-up is ordered by
+// publisher-supplied notification timestamps, so a peer whose clock is behind
+// ours (or a late-arriving row) could otherwise fall below the local cursor and
+// never be fetched. Duplicate rows are ignored by content hash.
+const CATCHUP_CURSOR_OVERLAP_SECS: u64 = 3600;
+const ARCHIVE_RETENTION_SWEEP_SECS: u64 = 6 * 3600;
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = env!("CARGO_PKG_NAME"),
@@ -104,6 +122,9 @@ struct CliArgs {
 
     #[arg(long, env = "ARCHIVE_PATH", default_value = DEFAULT_ARCHIVE_PATH)]
     archive_path: String,
+
+    #[arg(long, env = "ARCHIVE_RETENTION_DAYS", default_value_t = 0)]
+    archive_retention_days: u64,
 
     #[arg(long = "catchup-enabled", visible_alias = "catchup", env = "CATCHUP_ENABLED", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true")]
     catchup_enabled: Option<bool>,
@@ -519,6 +540,56 @@ impl GossipNotification {
 #[derive(Debug, Clone)]
 struct ArchiveSyncHandler {
     db: Arc<Mutex<archive::Archive>>,
+    // Bounds how many peers can hold an archive-sync connection at once.
+    sync_permits: Arc<Semaphore>,
+}
+
+/// Read exactly `buf.len()` bytes with a hard per-operation timeout. Without
+/// this a peer can hold a handler slot open indefinitely by trickling bytes.
+async fn read_exact_timed(
+    recv: &mut iroh::endpoint::RecvStream,
+    buf: &mut [u8],
+    what: &str,
+) -> Result<(), std::io::Error> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+        recv.read_exact(buf),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{what}: {e}"),
+        )),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{what}: timed out after {ARCHIVE_SYNC_IO_TIMEOUT_SECS}s"),
+        )),
+    }
+}
+
+async fn write_all_timed(
+    send: &mut iroh::endpoint::SendStream,
+    buf: &[u8],
+    what: &str,
+) -> Result<(), std::io::Error> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+        send.write_all(buf),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            format!("{what}: {e}"),
+        )),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{what}: timed out after {ARCHIVE_SYNC_IO_TIMEOUT_SECS}s"),
+        )),
+    }
 }
 
 impl iroh::protocol::ProtocolHandler for ArchiveSyncHandler {
@@ -526,63 +597,145 @@ impl iroh::protocol::ProtocolHandler for ArchiveSyncHandler {
         &self,
         connection: iroh::endpoint::Connection,
     ) -> Result<(), iroh::protocol::AcceptError> {
-        let result = self.sync_once(&connection).await;
+        // Reject before doing any work when the handler budget is exhausted.
+        let permit = match self.sync_permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                eprintln!(
+                    "\x1b[35m[SYNC] Rejecting archive-sync connection: {} concurrent handler(s) active\x1b[0m",
+                    MAX_CONCURRENT_ARCHIVE_SYNC
+                );
+                connection.close(2u32.into(), b"busy");
+                return Ok(());
+            }
+        };
+
+        let result = self.serve_connection(&connection).await;
         // Explicitly close the connection so its QUIC receive buffer is freed
         // now rather than orphaned until the idle timeout fires. Dropping the
         // handle alone (the previous behavior) abandons the connection.
         connection.close(0u32.into(), b"sync complete");
+        drop(permit);
         result
     }
 }
 
 impl ArchiveSyncHandler {
-    async fn sync_once(
+    /// Serve page requests on one connection until the peer goes away or the
+    /// connection sits idle. Each page is bounded; the client sends a follow-up
+    /// request (new bidi stream) to continue past a full page.
+    async fn serve_connection(
         &self,
         connection: &iroh::endpoint::Connection,
     ) -> Result<(), iroh::protocol::AcceptError> {
-        let (mut send, mut recv) = connection.accept_bi().await?;
+        loop {
+            let stream = tokio::time::timeout(
+                std::time::Duration::from_secs(ARCHIVE_SYNC_IDLE_TIMEOUT_SECS),
+                connection.accept_bi(),
+            )
+            .await;
 
+            let (mut send, mut recv) = match stream {
+                Ok(Ok(streams)) => streams,
+                // Peer closed the connection, or the idle budget expired.
+                Ok(Err(_)) | Err(_) => break,
+            };
+
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(ARCHIVE_SYNC_STREAM_TIMEOUT_SECS),
+                self.sync_stream(&mut send, &mut recv),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("\x1b[35m[SYNC] Request failed: {}\x1b[0m", e);
+                    break;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "\x1b[35m[SYNC] Request timed out after {}s\x1b[0m",
+                        ARCHIVE_SYNC_STREAM_TIMEOUT_SECS
+                    );
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn sync_stream(
+        &self,
+        send: &mut iroh::endpoint::SendStream,
+        recv: &mut iroh::endpoint::RecvStream,
+    ) -> Result<(), std::io::Error> {
         // Read 8-byte big-endian u64 since_timestamp
         let mut ts_buf = [0u8; 8];
-        recv.read_exact(&mut ts_buf).await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("read timestamp: {e}")))?;
+        read_exact_timed(recv, &mut ts_buf, "read timestamp").await?;
         let since = u64::from_be_bytes(ts_buf);
 
+        // Optional 8-byte big-endian offset, appended by paginating clients.
+        // Older clients send only the timestamp and finish the stream, which
+        // makes this probe fail immediately and leaves offset at zero. Ignoring
+        // the extra bytes also keeps old servers compatible with new clients.
+        let mut offset = 0usize;
+        let mut offset_buf = [0u8; 8];
+        if let Ok(Ok(())) = tokio::time::timeout(
+            std::time::Duration::from_millis(ARCHIVE_SYNC_OFFSET_PROBE_MILLIS),
+            recv.read_exact(&mut offset_buf),
+        )
+        .await
+        {
+            offset = u64::from_be_bytes(offset_buf) as usize;
+        }
+
         println!(
-            "\x1b[36m[SYNC] Peer requested catch-up since {} ({}s ago)\x1b[0m",
+            "\x1b[36m[SYNC] Peer requested catch-up since {} ({}s ago), offset {}\x1b[0m",
             since,
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(since)
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(since),
+            offset
         );
 
         let payloads = {
-            let db = match self.db.lock() {
-                Ok(db) => db,
-                Err(e) => {
-                    eprintln!("\x1b[35m[SYNC] Archive lock poisoned: {}\x1b[0m", e);
-                    return Ok(());
-                }
+            let db = self.db.lock().map_err(|e| {
+                std::io::Error::other(format!("archive lock poisoned: {e}"))
+            })?;
+            let page_result = if offset == 0 {
+                db.messages_since(since, ARCHIVE_SYNC_PAGE_SIZE)
+            } else {
+                db.messages_page(since, offset, ARCHIVE_SYNC_PAGE_SIZE)
             };
-            db.messages_since(since).unwrap_or_default()
+            page_result.map_err(|e| {
+                std::io::Error::other(format!("archive query failed: {e}"))
+            })?
         };
 
-        // Cap response to avoid OOM on very large archives
-        let payloads: Vec<_> = if payloads.len() > 50_000 {
-            println!("\x1b[33m[SYNC] Capping response at 50000 of {} messages\x1b[0m", payloads.len());
-            payloads.into_iter().take(50_000).collect()
-        } else {
-            payloads
-        };
-
+        let mut sent = 0usize;
         for payload in &payloads {
+            // Defensive: messages_page already filters oversized legacy rows.
+            if !archive_sync_payload_len_ok(payload.len()) {
+                continue;
+            }
             let len = (payload.len() as u32).to_be_bytes();
-            send.write_all(&len).await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("write len: {e}")))?;
-            send.write_all(payload).await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("write payload: {e}")))?;
+            write_all_timed(send, &len, "write length").await?;
+            write_all_timed(send, payload, "write payload").await?;
+            sent += 1;
         }
 
-        send.finish()?;
-        println!("\x1b[36m[SYNC] Sent {} archived notifications\x1b[0m", payloads.len());
+        // A zero-length frame marks a clean end of page. Old clients already
+        // treat `len == 0` as end-of-stream, so this stays wire-compatible.
+        write_all_timed(send, &0u32.to_be_bytes(), "write page terminator").await?;
+        // `finish` is synchronous in iroh's SendStream API; it only marks the
+        // stream complete locally.
+        send.finish().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("finish: {e}"))
+        })?;
+
+        println!(
+            "\x1b[36m[SYNC] Sent {} archived notifications (page size {})\x1b[0m",
+            sent, ARCHIVE_SYNC_PAGE_SIZE
+        );
 
         Ok(())
     }
@@ -669,76 +822,240 @@ async fn run_catchup(
         }
     };
 
-    // Open bidi stream and send since_timestamp
-    let (mut send, mut recv) = match conn.open_bi().await {
-        Ok(streams) => streams,
-        Err(e) => {
-            eprintln!("\x1b[35m[CATCHUP] Failed to open stream: {}\x1b[0m", e);
-            conn.close(1u32.into(), b"stream open failed");
-            return;
-        }
-    };
+    // Ask for one bounded page at a time. The request stays compatible with
+    // the original wire format: the first 8 bytes are the `since` timestamp;
+    // paginating clients append an 8-byte row offset that old servers ignore.
+    // Each response is a sequence of length-prefixed payloads, terminated by a
+    // zero-length frame on new servers (old clients already stop on `len == 0`).
+    //
+    // The archive cursor is not advanced explicitly: it is MAX(notified_at) of
+    // the rows we successfully stored. Because pages are ordered by
+    // (notified_at, hash), a partial/interrupted catch-up always resumes at or
+    // before the first unfetched row on the next start.
+    let mut offset = 0usize;
+    let mut total_received = 0u64;
+    let mut accepted = 0u64;
+    let mut pages = 0u32;
+    let mut completed = false;
+    let mut stop_reason = String::new();
+    let mut prev_page_sig: Option<blake3::Hash> = None;
 
-    if let Err(e) = send.write_all(&since.to_be_bytes()).await {
-        eprintln!("\x1b[35m[CATCHUP] Failed to send timestamp: {}\x1b[0m", e);
-        conn.close(1u32.into(), b"write failed");
-        return;
-    }
-    let _ = send.finish();
-
-    // Read length-prefixed payloads
-    let mut count = 0u64;
     loop {
-        let mut len_buf = [0u8; 4];
-        match recv.read_exact(&mut len_buf).await {
-            Ok(()) => {}
-            Err(_) => break,
-        }
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 || len > 10_000_000 {
+        if pages >= CATCHUP_MAX_PAGES {
+            stop_reason = format!("stopped after {CATCHUP_MAX_PAGES} pages");
             break;
         }
+        pages += 1;
 
-        let mut payload = vec![0u8; len];
-        if recv.read_exact(&mut payload).await.is_err() {
-            break;
-        }
-
-        let authorized = {
-            let tp = trusted_publishers.read().unwrap();
-            parse_authorized_notification(&payload, &tp, allow_untrusted)
-        };
-        if let Some(notif) = authorized {
-            let sender_display = sender_prefix(&notif.sender);
-            let json = print_notification(&notif, &sender_display);
-            if let Some(ref tx) = sse_tx {
-                let _ = tx.send(json);
+        let (mut send, mut recv) = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            conn.open_bi(),
+        )
+        .await
+        {
+            Ok(Ok(streams)) => streams,
+            Ok(Err(e)) => {
+                stop_reason = format!("open stream failed: {e}");
+                break;
             }
-            if let Some(ref db_arc) = db {
-                let db_lock = db_arc.lock().unwrap();
-                match db_lock.store(
-                    &payload,
-                    &notif.sender,
-                    &notif.medium,
-                    &notif.reason,
-                    notif.timestamp,
-                    notif.iris.len(),
-                ) {
-                    Ok(true) => println!("\x1b[36m[ARCHIVE] Stored (catchup)\x1b[0m"),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
+            Err(_) => {
+                stop_reason = "open stream timed out".to_string();
+                break;
+            }
+        };
+
+        let mut request = [0u8; 16];
+        request[..8].copy_from_slice(&since.to_be_bytes());
+        request[8..].copy_from_slice(&(offset as u64).to_be_bytes());
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+            send.write_all(&request),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                stop_reason = format!("write request failed: {e}");
+                break;
+            }
+            Err(_) => {
+                stop_reason = "write request timed out".to_string();
+                break;
+            }
+        }
+        let _ = send.finish();
+
+        let page_started = Instant::now();
+        let mut page_count = 0usize;
+        let mut page_hasher = blake3::Hasher::new();
+        let mut saw_terminator = false;
+        let mut clean_stream_end = false;
+        let mut page_error: Option<String> = None;
+
+        loop {
+            if page_started.elapsed()
+                > std::time::Duration::from_secs(ARCHIVE_SYNC_STREAM_TIMEOUT_SECS)
+            {
+                page_error = Some(format!(
+                    "page timed out after {}s",
+                    ARCHIVE_SYNC_STREAM_TIMEOUT_SECS
+                ));
+                break;
+            }
+
+            let mut len_buf = [0u8; 4];
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+                recv.read_exact(&mut len_buf),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                // A clean stream finish is how pre-pagination servers (which
+                // send no zero-length terminator) end a response.
+                Ok(Err(iroh::endpoint::ReadExactError::FinishedEarly(_))) => {
+                    clean_stream_end = true;
+                    break;
+                }
+                Ok(Err(e)) => {
+                    page_error = Some(format!("read length failed: {e}"));
+                    break;
+                }
+                Err(_) => {
+                    page_error = Some(format!(
+                        "read length timed out after {}s",
+                        ARCHIVE_SYNC_IO_TIMEOUT_SECS
+                    ));
+                    break;
                 }
             }
-            count += 1;
+
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 {
+                saw_terminator = true;
+                break;
+            }
+            // Reject before allocating: the live gossip transport caps
+            // messages at 64 KiB, so anything larger is not a valid podping.
+            if !archive_sync_payload_len_ok(len) {
+                page_error = Some(format!(
+                    "peer sent an invalid {len}-byte payload (max {MAX_GOSSIP_MESSAGE_BYTES})"
+                ));
+                break;
+            }
+
+            let mut payload = vec![0u8; len];
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+                recv.read_exact(&mut payload),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    page_error = Some(format!("read payload failed: {e}"));
+                    break;
+                }
+                Err(_) => {
+                    page_error = Some(format!(
+                        "read payload timed out after {}s",
+                        ARCHIVE_SYNC_IO_TIMEOUT_SECS
+                    ));
+                    break;
+                }
+            }
+
+            // Count every frame, including ones we filter out: the server's
+            // page offset advances by rows sent, not rows accepted.
+            page_count += 1;
+            total_received += 1;
+            page_hasher.update(&payload);
+
+            let authorized = {
+                let tp = trusted_publishers.read().unwrap();
+                parse_authorized_notification(&payload, &tp, allow_untrusted)
+            };
+            if let Some(notif) = authorized {
+                let sender_display = sender_prefix(&notif.sender);
+                let json = print_notification(&notif, &sender_display);
+                if let Some(ref tx) = sse_tx {
+                    let _ = tx.send(json);
+                }
+                if let Some(ref db_arc) = db {
+                    let db_lock = db_arc.lock().unwrap();
+                    match db_lock.store(
+                        &payload,
+                        &notif.sender,
+                        &notif.medium,
+                        &notif.reason,
+                        notif.timestamp,
+                        notif.iris.len(),
+                    ) {
+                        Ok(true) => println!("\x1b[36m[ARCHIVE] Stored (catchup)\x1b[0m"),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
+                    }
+                }
+                accepted += 1;
+            }
+        }
+
+        if let Some(err) = page_error {
+            stop_reason = err;
+            break;
+        }
+
+        if page_count < ARCHIVE_SYNC_PAGE_SIZE {
+            // Short page (including an explicit empty page) is the end of the
+            // available history for this `since` value.
+            completed = true;
+            break;
+        }
+
+        let page_sig = page_hasher.finalize();
+        if prev_page_sig == Some(page_sig) {
+            stop_reason =
+                "peer returned an identical page; it likely ignores the pagination offset (old version)"
+                    .to_string();
+            break;
+        }
+        prev_page_sig = Some(page_sig);
+
+        // Do not advance the offset unless the whole page was consumed. On a
+        // mid-page failure the next start re-queries from the last stored
+        // notification timestamp instead of skipping the remainder.
+        if saw_terminator || clean_stream_end {
+            offset = offset.saturating_add(page_count);
+        } else {
+            stop_reason = "page ended unexpectedly".to_string();
+            break;
         }
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    if count > 0 {
+    if accepted > 0 {
         last_notification_time.store(now, Ordering::Relaxed);
     }
-    println!("\x1b[32m[CATCHUP] Catch-up complete: received {} notifications\x1b[0m", count);
-    conn.close(0u32.into(), b"catchup complete");
+    if completed {
+        println!(
+            "\x1b[32m[CATCHUP] Catch-up complete: received {} notifications ({} accepted, {} page(s))\x1b[0m",
+            total_received, accepted, pages
+        );
+    } else {
+        eprintln!(
+            "\x1b[33m[CATCHUP] Catch-up incomplete after {} page(s): received {} notifications ({} accepted); {}. \
+             Archive cursor stays at the last stored notification and will resume on the next start.\x1b[0m",
+            pages, total_received, accepted, stop_reason
+        );
+    }
+    conn.close(
+        if completed { 0u32 } else { 1u32 }.into(),
+        if completed {
+            b"catchup complete".as_slice()
+        } else {
+            b"catchup incomplete".as_slice()
+        },
+    );
 }
 
 //Main ---------------------------------------------------------------------------------------------
@@ -820,6 +1137,13 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         .with_writer(non_blocking)
         .init();
 
+    // Register SIGTERM early so a container stop during startup is not lost.
+    // The handler is only awaited at the end of startup, which is fine: tokio
+    // buffers the notification until then.
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     // WORKAROUND: iroh-quinn 0.16.1 panic resilience
     // iroh-quinn has a bug where a connection panic triggers a double-panic abort
     // (first panic poisons a mutex, destructor panics acquiring it, Rust aborts).
@@ -863,6 +1187,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     let peer_endorse_interval: u64 = args.peer_endorse_interval;
     let archive_enabled = args.archive_enabled.unwrap_or(false);
     let archive_path = args.archive_path;
+    let archive_retention_days = args.archive_retention_days;
 
     let allow_untrusted = args.allow_untrusted.unwrap_or(false);
     let trusted_publishers = Arc::new(RwLock::new(resolve_trusted_publishers(
@@ -924,6 +1249,14 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
 
     println!("  Topic: \"{}\"", TOPIC_STRING);
     println!("  Archive:      {}", if archive_enabled { &archive_path } else { "disabled" });
+    println!(
+        "  Archive retention: {}",
+        if archive_retention_days == 0 {
+            "disabled".to_string()
+        } else {
+            format!("{} day(s)", archive_retention_days)
+        }
+    );
     println!("  Catch-up:     {}", if catchup_enabled { "enabled" } else { "disabled" });
     println!("  SSE:          {}", if sse_enabled { format!("{}", sse_bind_addr) } else { "disabled".to_string() });
     if let Some(ref name) = friendly_name {
@@ -991,9 +1324,15 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         .spawn(endpoint.clone());
     let mut router_builder = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone());
+    // Shared across router replacements after a reconnect so the limit holds
+    // for the lifetime of the process.
+    let archive_sync_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_ARCHIVE_SYNC));
 
     if let Some(ref db_arc) = db {
-        let handler = ArchiveSyncHandler { db: db_arc.clone() };
+        let handler = ArchiveSyncHandler {
+            db: db_arc.clone(),
+            sync_permits: archive_sync_permits.clone(),
+        };
         router_builder = router_builder.accept(ARCHIVE_SYNC_ALPN, handler);
         println!("  Archive sync: serving on ALPN {}", std::str::from_utf8(ARCHIVE_SYNC_ALPN).unwrap());
     }
@@ -1025,7 +1364,8 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     let neighbor_count = Arc::new(AtomicU32::new(0));
     let neighbor_ids: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
     let unique_sources: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let last_seq_per_sender: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let last_seq_per_sender: Arc<Mutex<HashMap<String, SenderSequence>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let start_instant = std::time::Instant::now();
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let reconnect_requested = Arc::new(AtomicBool::new(false));
@@ -1037,6 +1377,76 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     let shared_endpoint: Arc<tokio::sync::RwLock<iroh::Endpoint>> =
         Arc::new(tokio::sync::RwLock::new(endpoint.clone()));
     let receive_generation = Arc::new(AtomicU64::new(0));
+
+    // --- Optional archive retention ---
+    if archive_retention_days > 0 {
+        if let Some(ref db_arc) = db {
+            let retention_secs = archive_retention_days.saturating_mul(86_400);
+            let run_cleanup = |db_arc: &Arc<Mutex<archive::Archive>>| {
+                let cutoff = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    .saturating_sub(retention_secs);
+                match db_arc.lock() {
+                    Ok(archive) => match archive.cleanup_older_than(cutoff) {
+                        Ok(removed) => {
+                            println!(
+                                "[ARCHIVE] Retention cleanup removed {} message(s) older than {} day(s)",
+                                removed, archive_retention_days
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("\x1b[35m[WARN] Archive retention cleanup failed: {}\x1b[0m", e)
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("\x1b[35m[WARN] Archive lock poisoned during retention: {}\x1b[0m", e)
+                    }
+                }
+            };
+
+            run_cleanup(db_arc);
+
+            let cleanup_db = db_arc.clone();
+            let cleanup_shutdown = shutdown_flag.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        ARCHIVE_RETENTION_SWEEP_SECS,
+                    ))
+                    .await;
+                    if cleanup_shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let cutoff = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        .saturating_sub(retention_secs);
+                    match cleanup_db.lock() {
+                        Ok(archive) => match archive.cleanup_older_than(cutoff) {
+                            Ok(removed) if removed > 0 => {
+                                println!(
+                                    "[ARCHIVE] Retention cleanup removed {} message(s)",
+                                    removed
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => eprintln!(
+                                "\x1b[35m[WARN] Archive retention cleanup failed: {}\x1b[0m",
+                                e
+                            ),
+                        },
+                        Err(e) => eprintln!(
+                            "\x1b[35m[WARN] Archive lock poisoned during retention: {}\x1b[0m",
+                            e
+                        ),
+                    }
+                }
+            });
+        }
+    }
 
     // --- Adaptive memory watchdog (iroh #4390 leak mitigation) ---
     if memwatch::enabled() {
@@ -1305,6 +1715,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         let reconnect_last_notif = last_notification_time.clone();
         let reconnect_peer_names = peer_names.clone();
         let reconnect_db = db.clone();
+        let reconnect_archive_permits = archive_sync_permits.clone();
         let reconnect_sse_tx = sse_tx.clone();
         let reconnect_notif_count = notifications_received.clone();
         let reconnect_receive_generation = receive_generation.clone();
@@ -1417,7 +1828,10 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                     let mut new_router_builder = Router::builder(_current_endpoint.clone())
                         .accept(iroh_gossip::ALPN, new_gossip.clone());
                     if let Some(ref db_arc) = reconnect_db {
-                        let handler = ArchiveSyncHandler { db: db_arc.clone() };
+                        let handler = ArchiveSyncHandler {
+                            db: db_arc.clone(),
+                            sync_permits: reconnect_archive_permits.clone(),
+                        };
                         new_router_builder = new_router_builder.accept(ARCHIVE_SYNC_ALPN, handler);
                     }
                     // Replace the router: dropping the old one stops its accept loop,
@@ -1620,17 +2034,25 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         let catchup_db = db.clone();
         let catchup_sse_tx = sse_tx.clone();
 
-        let since = if let Some(ref db_arc) = db {
-            let db_lock = db_arc.lock().unwrap();
-            db_lock.latest_timestamp()
+        let latest = if let Some(ref db_arc) = db {
+            db_arc
+                .lock()
                 .ok()
-                .flatten()
-                .unwrap_or_else(|| {
-                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 86400
-                })
+                .and_then(|db_lock| db_lock.latest_timestamp().ok().flatten())
         } else {
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 86400
+            None
         };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let since = catchup_since_from_latest(latest, now);
+        println!(
+            "[CATCHUP] Local archive cursor: {} (requesting since {}, with {}s overlap)",
+            latest.map_or("none".to_string(), |ts| ts.to_string()),
+            since,
+            CATCHUP_CURSOR_OVERLAP_SECS
+        );
 
         let (neighbor_tx, mut neighbor_rx) = tokio::sync::mpsc::channel::<iroh::EndpointId>(1);
         let tx_arc = Arc::new(Mutex::new(Some(neighbor_tx)));
@@ -1684,9 +2106,34 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         shared_sender.clone(),
     );
 
-    tokio::signal::ctrl_c().await?;
-    println!("\n[info] shutting down...");
+    // SIGTERM is what Docker, Kubernetes, and systemd send by default; the
+    // old code only awaited Ctrl-C, so the graceful path never ran in
+    // container deployments.
+    let shutdown_signal = async {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    result?;
+                    Ok::<&str, anyhow::Error>("SIGINT")
+                }
+                _ = sigterm.recv() => Ok("SIGTERM"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await?;
+            Ok::<&str, anyhow::Error>("Ctrl-C")
+        }
+    };
+
+    let shutdown_reason = shutdown_signal.await?;
+    println!("\n[info] received {}, shutting down...", shutdown_reason);
     shutdown_flag.store(true, Ordering::Relaxed);
+
+    // The reconnect task may have replaced the startup endpoint with a fresh
+    // one. Close the handle it published, not the original endpoint.
+    let closing_endpoint = shared_endpoint.read().await.clone();
 
     // Hard shutdown timeout — if endpoint.close() hangs (e.g., relay keeps
     // receiving packets from peers), force exit after 5 seconds.
@@ -1694,7 +2141,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     tokio::pin!(shutdown_deadline);
 
     tokio::select! {
-        _ = endpoint.close() => {
+        _ = closing_endpoint.close() => {
             println!("[info] Clean shutdown complete.");
         }
         _ = &mut shutdown_deadline => {
@@ -1708,7 +2155,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
 }
 
 //Incoming Iroh gossip event handler
-fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_tx: &Option<tokio::sync::broadcast::Sender<String>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, u64>>>, unique_sources: &Arc<Mutex<HashSet<String>>>, allow_untrusted: bool) {
+fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_tx: &Option<tokio::sync::broadcast::Sender<String>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, SenderSequence>>>, unique_sources: &Arc<Mutex<HashSet<String>>>, allow_untrusted: bool) {
     match event {
         Event::Received(msg) => {
             let raw = &msg.content[..];
@@ -1764,10 +2211,11 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                                 }
                             }
                         }
+                        let evicted = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
                         if pruned > 0 {
                             println!("\x1b[36m[PEERS] Aged out {} peer(s) not heard from in {}s\x1b[0m", pruned, PEER_NAME_TTL_SECS);
                         }
-                        if changed || pruned > 0 {
+                        if changed || pruned > 0 || evicted > 0 {
                             print_peer_table(&names);
                         }
                     }
@@ -1812,30 +2260,27 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                             if let Ok(node_id) = announce.node_id.parse::<iroh::EndpointId>() {
                                 changed |= upsert_peer_name(&mut names, &node_id.to_string(), &sanitized, now);
                             }
-                            if changed {
+                            let evicted = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
+                            if changed || evicted > 0 {
                                 print_peer_table(&names);
                             }
                         }
                     }
 
-                    // Add endorsed keys
+                    // Add endorsed keys. A single message may contribute only a
+                    // bounded number of keys, every key must be a 32-byte hex
+                    // pubkey, and the network-fed trust set has a hard ceiling.
                     if let Some(ref node_list) = announce.node_list {
-                        let mut added = 0;
-                        {
+                        let (added, rejected) = {
                             let mut tp = trusted_publishers.write().unwrap();
-                            for key in node_list {
-                                let Some(key) = normalize_trusted_key(key) else {
-                                    eprintln!(
-                                        "\x1b[35m[WARN] PeerEndorse from {} contained an invalid key, ignoring\x1b[0m",
-                                        sender_prefix(&sender)
-                                    );
-                                    continue;
-                                };
-                                if tp.insert(key.clone()) {
-                                    added += 1;
-                                    println!("\x1b[32m[ENDORSE] Added trusted publisher {} (endorsed by {})\x1b[0m", sender_prefix(&key), sender_prefix(&sender));
-                                }
-                            }
+                            apply_endorsements(&mut tp, node_list)
+                        };
+                        if rejected > 0 {
+                            eprintln!(
+                                "\x1b[33m[ENDORSE] Ignored {} invalid or over-cap endorsed key(s) from {}\x1b[0m",
+                                rejected,
+                                sender_prefix(&sender)
+                            );
                         }
                         if added > 0 {
                             let tp = trusted_publishers.read().unwrap();
@@ -1873,19 +2318,20 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                         // Sequence gap detection
                         if let Some(seq) = notif.seq {
                             let mut last_seqs = last_seq_per_sender.lock().unwrap();
-                            if let Some(&last) = last_seqs.get(&notif.sender) {
-                                if seq > last + 1 {
-                                    let missed = seq - last - 1;
-                                    eprintln!(
-                                        "\x1b[1;33m[SEQ] Gap from {}: expected seq {}, got {} (missed {})\x1b[0m",
-                                        sender_prefix(&notif.sender),
-                                        last + 1,
-                                        seq,
-                                        missed
-                                    );
-                                }
+                            if let Some((last, missed)) = record_sender_sequence(
+                                &mut last_seqs,
+                                &notif.sender,
+                                seq,
+                                now,
+                            ) {
+                                eprintln!(
+                                    "\x1b[1;33m[SEQ] Gap from {}: expected seq {}, got {} (missed {})\x1b[0m",
+                                    sender_prefix(&notif.sender),
+                                    last + 1,
+                                    seq,
+                                    missed
+                                );
                             }
-                            last_seqs.insert(notif.sender.clone(), seq);
                         }
                         let sender_display = {
                             let names = peer_names.read().unwrap();
@@ -2049,18 +2495,86 @@ fn display_sender(sender: &str, names: &HashMap<String, PeerNameEntry>) -> Strin
     }
 }
 
+/// Catch-up cursor derived from the local archive: the latest stored
+/// notification timestamp minus an overlap window. The overlap re-fetches a
+/// bounded tail so clock skew or late rows cannot strand history behind the
+/// cursor; duplicates are ignored by content hash. With no archive, request the
+/// last day as before.
+fn catchup_since_from_latest(latest: Option<u64>, now: u64) -> u64 {
+    match latest {
+        Some(ts) => ts.saturating_sub(CATCHUP_CURSOR_OVERLAP_SECS),
+        None => now.saturating_sub(86_400),
+    }
+}
+
+/// Catch-up frames must fit the live gossip transport limit (64 KiB).
+fn archive_sync_payload_len_ok(len: usize) -> bool {
+    len > 0 && len <= MAX_GOSSIP_MESSAGE_BYTES
+}
+
 // Sanitize a friendly name received from a remote peer: escape control chars, limit to 64 chars
 fn sanitize_friendly_name(name: &str) -> String {
     sanitize_remote_display_capped(name, 64).trim().to_string()
 }
 
+// Peer names arrive from the network, so the table is both capped and
+// rate-limited: a peer rotating identities cannot produce O(N^2) log volume.
+static LAST_PEER_TABLE_PRINT: Mutex<Option<Instant>> = Mutex::new(None);
+static SUPPRESSED_PEER_TABLE_PRINTS: AtomicU64 = AtomicU64::new(0);
+
 fn print_peer_table(names: &HashMap<String, PeerNameEntry>) {
-    println!("\x1b[36m--- Known peers ({}) ---\x1b[0m", names.len());
-    for (key, entry) in names {
-        let short_key = sanitize_remote_display_capped(key, 16);
-        println!("\x1b[36m  \"{}\"  -> {}...\x1b[0m", entry.name, short_key);
+    let now = Instant::now();
+    let mut last = LAST_PEER_TABLE_PRINT.lock().unwrap();
+    if let Some(previous) = *last {
+        if now.duration_since(previous)
+            < std::time::Duration::from_secs(PEER_TABLE_PRINT_INTERVAL_SECS)
+        {
+            SUPPRESSED_PEER_TABLE_PRINTS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
-    println!("\x1b[36m---\x1b[0m");
+    *last = Some(now);
+    let suppressed = SUPPRESSED_PEER_TABLE_PRINTS.swap(0, Ordering::Relaxed);
+    print!("{}", format_peer_table(names, suppressed));
+}
+
+/// Format at most PEER_TABLE_MAX_ROWS entries (newest first) so log output is
+/// O(1) in the number of known peers.
+fn format_peer_table(names: &HashMap<String, PeerNameEntry>, suppressed: u64) -> String {
+    let mut entries: Vec<(&String, &PeerNameEntry)> = names.iter().collect();
+    entries.sort_by(|a, b| {
+        b.1.last_seen
+            .cmp(&a.1.last_seen)
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let shown = entries.len().min(PEER_TABLE_MAX_ROWS);
+
+    let mut out = format!(
+        "\x1b[36m--- Known peers ({}; showing {}) ---\x1b[0m\n",
+        names.len(),
+        shown
+    );
+    for (key, entry) in entries.iter().take(shown) {
+        let short_key = sanitize_remote_display_capped(key, 16);
+        out.push_str(&format!(
+            "\x1b[36m  \"{}\"  -> {}...\x1b[0m\n",
+            entry.name, short_key
+        ));
+    }
+    if entries.len() > shown {
+        out.push_str(&format!(
+            "\x1b[36m  ... and {} more\x1b[0m\n",
+            entries.len() - shown
+        ));
+    }
+    if suppressed > 0 {
+        out.push_str(&format!(
+            "\x1b[90m  ({} table update(s) suppressed in the last {}s)\x1b[0m\n",
+            suppressed, PEER_TABLE_PRINT_INTERVAL_SECS
+        ));
+    }
+    out.push_str("\x1b[36m---\x1b[0m\n");
+    out
 }
 
 // Compare two semver-style version strings (e.g. "0.1.4").
@@ -2324,6 +2838,15 @@ async fn join_peers_timeout(
     }
 }
 
+// Network-fed state bounds. These maps are reachable by any gossip peer.
+const MAX_PEER_NAMES: usize = 512;
+const PEER_TABLE_MAX_ROWS: usize = 20;
+const PEER_TABLE_PRINT_INTERVAL_SECS: u64 = 30;
+const MAX_TRACKED_SEQUENCE_SENDERS: usize = 1024;
+const SEQUENCE_TRACKER_TTL_SECS: u64 = 3600;
+const MAX_ENDORSED_KEYS_PER_MESSAGE: usize = 32;
+const MAX_NETWORK_TRUSTED_PUBLISHERS: usize = 4096;
+
 /// A peer's display name plus when we last heard an announce/endorse naming it.
 /// Entries silent for longer than PEER_NAME_TTL_SECS are aged out so ephemeral
 /// node identities (e.g. containers without a persistent key) don't accumulate.
@@ -2348,6 +2871,118 @@ fn upsert_peer_name(names: &mut HashMap<String, PeerNameEntry>, key: &str, name:
     let changed = names.get(key).is_none_or(|e| e.name != name);
     names.insert(key.to_string(), PeerNameEntry { name: name.to_string(), last_seen: now });
     changed
+}
+
+/// Keep the peer-name map bounded under identity churn. Oldest `last_seen`
+/// entries are evicted first. Returns how many entries were removed.
+fn enforce_peer_name_cap(names: &mut HashMap<String, PeerNameEntry>, max: usize) -> usize {
+    if names.len() <= max {
+        return 0;
+    }
+    let mut by_age: Vec<(String, u64)> = names
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.last_seen))
+        .collect();
+    by_age.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let to_remove = names.len() - max;
+    for (key, _) in by_age.into_iter().take(to_remove) {
+        names.remove(&key);
+    }
+    to_remove
+}
+
+/// Per-sender gossip sequence state used for gap detection. Bounded and
+/// TTL-pruned because senders are network-fed.
+#[derive(Debug, Clone, Copy)]
+struct SenderSequence {
+    seq: u64,
+    last_seen: u64,
+}
+
+/// Record a sender's sequence number, returning `(previous_seq, missed)` when
+/// the new sequence skips ahead. Evicts the oldest senders when the map is at
+/// its cap; stale entries are pruned first.
+fn record_sender_sequence(
+    seqs: &mut HashMap<String, SenderSequence>,
+    sender: &str,
+    seq: u64,
+    now: u64,
+) -> Option<(u64, u64)> {
+    if !seqs.contains_key(sender) && seqs.len() >= MAX_TRACKED_SEQUENCE_SENDERS {
+        seqs.retain(|_, e| now.saturating_sub(e.last_seen) <= SEQUENCE_TRACKER_TTL_SECS);
+        while seqs.len() >= MAX_TRACKED_SEQUENCE_SENDERS {
+            let oldest = seqs
+                .iter()
+                .min_by(|a, b| {
+                    a.1.last_seen
+                        .cmp(&b.1.last_seen)
+                        .then_with(|| a.0.cmp(b.0))
+                })
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    seqs.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    let gap = seqs.get(sender).and_then(|previous| {
+        if seq > previous.seq.saturating_add(1) {
+            Some((previous.seq, seq - previous.seq - 1))
+        } else {
+            None
+        }
+    });
+
+    seqs.insert(
+        sender.to_string(),
+        SenderSequence {
+            seq,
+            last_seen: now,
+        },
+    );
+    gap
+}
+
+/// A trusted-publisher key must be a 32-byte ed25519 public key in hex.
+#[cfg(test)]
+fn is_valid_pubkey_hex(key: &str) -> bool {
+    normalize_trusted_key(key).is_some()
+}
+
+/// Apply keys from one PeerEndorse. Returns `(added, rejected)`. Keys are
+/// validated before insertion, a single message may add at most
+/// MAX_ENDORSED_KEYS_PER_MESSAGE, and the network-fed set is capped at
+/// MAX_NETWORK_TRUSTED_PUBLISHERS (operator-provided file entries are not
+/// discarded).
+fn apply_endorsements(tp: &mut HashSet<String>, node_list: &[String]) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut accepted_from_message = 0usize;
+    let mut rejected = 0usize;
+
+    for key in node_list {
+        let Some(key) = normalize_trusted_key(key) else {
+            rejected += 1;
+            continue;
+        };
+        if tp.contains(&key) {
+            continue;
+        }
+        if accepted_from_message >= MAX_ENDORSED_KEYS_PER_MESSAGE
+            || tp.len() >= MAX_NETWORK_TRUSTED_PUBLISHERS
+        {
+            rejected += 1;
+            continue;
+        }
+        tp.insert(key);
+        added += 1;
+        accepted_from_message += 1;
+    }
+
+    (added, rejected)
 }
 
 /// LRU update of the known-peers list: a re-sighted peer moves to the end, a new
@@ -2502,7 +3137,7 @@ fn spawn_receive_task(
     neighbor_count: Arc<AtomicU32>,
     neighbor_ids: Arc<RwLock<HashSet<String>>>,
     unique_sources: Arc<Mutex<HashSet<String>>>,
-    last_seq_per_sender: Arc<Mutex<HashMap<String, u64>>>,
+    last_seq_per_sender: Arc<Mutex<HashMap<String, SenderSequence>>>,
     trusted_monitors: Arc<RwLock<HashSet<String>>>,
     shared_sender: Arc<tokio::sync::RwLock<GossipSender>>,
 ) {
@@ -2720,6 +3355,124 @@ mod tests {
         upsert_peer_name(&mut names, "k", "alice", 100);
         upsert_peer_name(&mut names, "k", "alice", 500);
         assert_eq!(names.get("k").unwrap().last_seen, 500);
+    }
+
+    #[test]
+    fn peer_name_cap_evicts_oldest_entries() {
+        let mut names = HashMap::new();
+        for i in 0..(MAX_PEER_NAMES + 10) {
+            upsert_peer_name(&mut names, &format!("k{i:04}"), "peer", i as u64);
+        }
+
+        let removed = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
+        assert_eq!(removed, 10);
+        assert_eq!(names.len(), MAX_PEER_NAMES);
+        for i in 0..10 {
+            assert!(!names.contains_key(&format!("k{i:04}")));
+        }
+        assert!(names.contains_key("k0010"));
+    }
+
+    #[test]
+    fn peer_table_format_is_bounded_and_summarises() {
+        let mut names = HashMap::new();
+        for i in 0..100 {
+            names.insert(
+                format!("k{i:04}"),
+                PeerNameEntry {
+                    name: format!("peer-{i}"),
+                    last_seen: i as u64,
+                },
+            );
+        }
+
+        let out = format_peer_table(&names, 7);
+        assert!(out.contains("Known peers (100; showing 20)"));
+        assert!(out.contains("... and 80 more"));
+        assert!(out.contains("7 table update(s) suppressed"));
+        assert_eq!(out.matches("  -> ").count(), PEER_TABLE_MAX_ROWS);
+    }
+
+    #[test]
+    fn sequence_tracker_detects_gaps_and_evicts_over_cap() {
+        let mut seqs = HashMap::new();
+        assert_eq!(record_sender_sequence(&mut seqs, "a", 1, 100), None);
+        assert_eq!(
+            record_sender_sequence(&mut seqs, "a", 3, 101),
+            Some((1, 1))
+        );
+
+        for i in 0..MAX_TRACKED_SEQUENCE_SENDERS {
+            record_sender_sequence(&mut seqs, &format!("s{i}"), 1, 200);
+        }
+        assert_eq!(seqs.len(), MAX_TRACKED_SEQUENCE_SENDERS);
+        assert!(!seqs.contains_key("a"), "oldest sender should be evicted");
+    }
+
+    #[test]
+    fn sequence_tracker_prunes_stale_senders_under_pressure() {
+        let mut seqs = HashMap::new();
+        for i in 0..MAX_TRACKED_SEQUENCE_SENDERS {
+            record_sender_sequence(&mut seqs, &format!("s{i}"), 1, 100);
+        }
+        record_sender_sequence(
+            &mut seqs,
+            "new",
+            1,
+            100 + SEQUENCE_TRACKER_TTL_SECS + 1,
+        );
+        assert_eq!(seqs.len(), 1);
+        assert!(seqs.contains_key("new"));
+    }
+
+    #[test]
+    fn pubkey_validation_requires_32_byte_hex() {
+        assert!(is_valid_pubkey_hex(&"ab".repeat(32)));
+        assert!(is_valid_pubkey_hex(&"AB".repeat(32)));
+        assert!(!is_valid_pubkey_hex(&"ab".repeat(31)));
+        assert!(!is_valid_pubkey_hex(&"ab".repeat(33)));
+        assert!(!is_valid_pubkey_hex(&"zz".repeat(32)));
+        assert!(!is_valid_pubkey_hex(""));
+    }
+
+    #[test]
+    fn endorsements_cap_per_message() {
+        let mut tp = HashSet::new();
+        let list: Vec<String> = (0..50).map(|i| format!("{:064x}", i + 1)).collect();
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, MAX_ENDORSED_KEYS_PER_MESSAGE);
+        assert_eq!(rejected, 50 - MAX_ENDORSED_KEYS_PER_MESSAGE);
+        assert_eq!(tp.len(), MAX_ENDORSED_KEYS_PER_MESSAGE);
+    }
+
+    #[test]
+    fn endorsements_reject_invalid_keys() {
+        let mut tp = HashSet::new();
+        let list = vec![
+            "zz".repeat(32),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "ab".repeat(32),
+        ];
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, 1);
+        assert_eq!(rejected, 3);
+        assert_eq!(tp.len(), 1);
+    }
+
+    #[test]
+    fn endorsements_respect_total_trust_cap() {
+        let mut tp: HashSet<String> = (0..MAX_NETWORK_TRUSTED_PUBLISHERS)
+            .map(|i| format!("{:064x}", i + 1))
+            .collect();
+        let list = vec![format!("{:064x}", MAX_NETWORK_TRUSTED_PUBLISHERS + 1)];
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, 0);
+        assert_eq!(rejected, 1);
+        assert_eq!(tp.len(), MAX_NETWORK_TRUSTED_PUBLISHERS);
     }
 
     #[test]
@@ -3258,4 +4011,32 @@ mod tests {
         assert_eq!(snapshot.last_notification, 0);
         assert!(snapshot.sources.is_empty());
     }
+
+    #[test]
+    fn archive_payload_length_accepts_only_live_gossip_sizes() {
+        assert!(!archive_sync_payload_len_ok(0));
+        assert!(archive_sync_payload_len_ok(1));
+        assert!(archive_sync_payload_len_ok(MAX_GOSSIP_MESSAGE_BYTES));
+        assert!(!archive_sync_payload_len_ok(MAX_GOSSIP_MESSAGE_BYTES + 1));
+        assert!(!archive_sync_payload_len_ok(10_000_000));
+    }
+
+    #[test]
+    fn catchup_cursor_rewinds_overlap_for_clock_skew() {
+        assert_eq!(
+            catchup_since_from_latest(Some(10_000), 20_000),
+            10_000 - CATCHUP_CURSOR_OVERLAP_SECS
+        );
+        assert_eq!(
+            catchup_since_from_latest(Some(100), 20_000),
+            0,
+            "a cursor inside the overlap must not underflow"
+        );
+        assert_eq!(
+            catchup_since_from_latest(None, 100_000),
+            100_000 - 86_400
+        );
+    }
+
+
 }
