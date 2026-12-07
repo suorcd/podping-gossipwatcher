@@ -13,12 +13,31 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check
         run: cargo check --workspace --locked
       - name: Clippy
-        run: cargo clippy --workspace --locked
+        run: cargo clippy --workspace --all-targets --locked
       - name: Test
         run: cargo test --workspace --locked
       - name: Build
         run: cargo build -p podping-gossipwatcher --locked
+
+  docker:
+    name: Build self-contained Dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build local image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          tags: podping-gossipwatcher:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
