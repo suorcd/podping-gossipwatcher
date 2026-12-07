@@ -10,10 +10,10 @@ permissions:
   contents: write
   packages: write
 
-# Serialize runs of the same ref (including retries of the same tag) so two
-# release jobs cannot race to create the same GitHub release or image tag.
+# Serialize tag releases across refs (two stable tags could otherwise race to
+# move :latest). Pull-request runs stay per-ref so they do not block each other.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'push' && github.repository || github.ref }}
   cancel-in-progress: false
 
 jobs:
