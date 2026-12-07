@@ -1137,6 +1137,13 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         .with_writer(non_blocking)
         .init();
 
+    // Register SIGTERM early so a container stop during startup is not lost.
+    // The handler is only awaited at the end of startup, which is fine: tokio
+    // buffers the notification until then.
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     // WORKAROUND: iroh-quinn 0.16.1 panic resilience
     // iroh-quinn has a bug where a connection panic triggers a double-panic abort
     // (first panic poisons a mutex, destructor panics acquiring it, Rust aborts).
@@ -2099,9 +2106,34 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         shared_sender.clone(),
     );
 
-    tokio::signal::ctrl_c().await?;
-    println!("\n[info] shutting down...");
+    // SIGTERM is what Docker, Kubernetes, and systemd send by default; the
+    // old code only awaited Ctrl-C, so the graceful path never ran in
+    // container deployments.
+    let shutdown_signal = async {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    result?;
+                    Ok::<&str, anyhow::Error>("SIGINT")
+                }
+                _ = sigterm.recv() => Ok("SIGTERM"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await?;
+            Ok::<&str, anyhow::Error>("Ctrl-C")
+        }
+    };
+
+    let shutdown_reason = shutdown_signal.await?;
+    println!("\n[info] received {}, shutting down...", shutdown_reason);
     shutdown_flag.store(true, Ordering::Relaxed);
+
+    // The reconnect task may have replaced the startup endpoint with a fresh
+    // one. Close the handle it published, not the original endpoint.
+    let closing_endpoint = shared_endpoint.read().await.clone();
 
     // Hard shutdown timeout — if endpoint.close() hangs (e.g., relay keeps
     // receiving packets from peers), force exit after 5 seconds.
@@ -2109,7 +2141,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     tokio::pin!(shutdown_deadline);
 
     tokio::select! {
-        _ = endpoint.close() => {
+        _ = closing_endpoint.close() => {
             println!("[info] Clean shutdown complete.");
         }
         _ = &mut shutdown_deadline => {
