@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::io::Write;
 use std::os::unix::io::FromRawFd;
-use clap::{CommandFactory, Parser};
+use clap::Parser;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures_lite::StreamExt;
 use iroh::protocol::Router;
@@ -50,8 +50,8 @@ const DEFAULT_PEER_ANNOUNCE_INTERVAL: u64 = 300;
 const DEFAULT_PEER_ENDORSE_INTERVAL: u64 = 45;
 const REBOOTSTRAP_TIMEOUT: u64 = 180;
 const REJOIN_INTERVAL_SECS: u64 = 1800; // Re-join peers every 30 minutes to prevent topology drift
-const ISOLATION_CHECK_INTERVAL_SECS: u64 = 300; // Check for topology isolation every 5 minutes
-const ISOLATION_MIN_UNIQUE_PEERS: usize = 3;    // Minimum unique source peers to consider healthy
+const DEFAULT_ISOLATION_CHECK_INTERVAL_SECS: u64 = 300; // Check for topology isolation every 5 minutes
+const DEFAULT_ISOLATION_MIN_UNIQUE_PEERS: usize = 3;    // Minimum unique source peers to consider healthy
 const ENDPOINT_RESET_AFTER_RECONNECTS: u32 = 3; // Create fresh endpoint after N consecutive reconnects
 const RECONNECT_AFTER_FAILURES: u64 = 5;
 const RECONNECT_SHUTDOWN_TIMEOUT_SECS: u64 = 30; // Cap on old gossip actor shutdown during reconnect
@@ -68,11 +68,13 @@ const DEFAULT_SSE_BUFFER_SIZE: usize = 1000;
 #[command(
     name = env!("CARGO_PKG_NAME"),
     about = "iroh p2p gossip watcher for podping",
+    version,
     disable_version_flag = true
 )]
 struct CliArgs {
-    #[arg(short = 'v', short_alias = 'V', long = "version", action = clap::ArgAction::SetTrue, help = "Print version information and exit")]
-    version: bool,
+    /// Print version information and exit (clap's built-in Version action).
+    #[arg(short = 'v', short_alias = 'V', long = "version", action = clap::ArgAction::Version, help = "Print version information and exit")]
+    _version: Option<bool>,
 
     #[arg(long, env = "BOOTSTRAP_PEER_IDS", default_value = DEFAULT_BOOTSTRAP_PEER_IDS)]
     bootstrap_peer_ids: String,
@@ -95,6 +97,12 @@ struct CliArgs {
     #[arg(long, env = "PEER_ENDORSE_INTERVAL", default_value_t = DEFAULT_PEER_ENDORSE_INTERVAL)]
     peer_endorse_interval: u64,
 
+    #[arg(long, env = "ISOLATION_CHECK_INTERVAL", default_value_t = DEFAULT_ISOLATION_CHECK_INTERVAL_SECS)]
+    isolation_check_interval: u64,
+
+    #[arg(long, env = "ISOLATION_MIN_UNIQUE_PEERS", default_value_t = DEFAULT_ISOLATION_MIN_UNIQUE_PEERS)]
+    isolation_min_unique_peers: usize,
+
     #[arg(long = "archive-enabled", visible_alias = "archive", env = "ARCHIVE_ENABLED", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true")]
     archive_enabled: Option<bool>,
 
@@ -107,10 +115,10 @@ struct CliArgs {
     #[arg(long = "sse-enabled", visible_alias = "sse", env = "SSE_ENABLED", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true")]
     sse_enabled: Option<bool>,
 
-    #[arg(long, env = "SSE_BIND_ADDR", default_value = DEFAULT_SSE_BIND_ADDR)]
-    sse_bind_addr: String,
+    #[arg(long, env = "SSE_BIND_ADDR", default_value = DEFAULT_SSE_BIND_ADDR, value_parser = sse::parse_bind_addr)]
+    sse_bind_addr: std::net::SocketAddr,
 
-    #[arg(long, env = "SSE_BUFFER_SIZE", default_value_t = DEFAULT_SSE_BUFFER_SIZE)]
+    #[arg(long, env = "SSE_BUFFER_SIZE", default_value_t = DEFAULT_SSE_BUFFER_SIZE, value_parser = parse_sse_buffer_size)]
     sse_buffer_size: usize,
 
     #[arg(long, env = "NODE_FRIENDLY_NAME")]
@@ -118,6 +126,14 @@ struct CliArgs {
 
     #[arg(long, env = "TRACE_FD3", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true")]
     trace_fd3: Option<bool>,
+}
+
+fn parse_sse_buffer_size(s: &str) -> Result<usize, String> {
+    let size = s
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| format!("invalid SSE_BUFFER_SIZE '{s}': {e}"))?;
+    sse::validate_buffer_size(size)
 }
 
 fn parse_boolish(s: &str) -> Result<bool, String> {
@@ -594,7 +610,7 @@ async fn run_catchup(
     trusted_publishers: &Arc<RwLock<HashSet<String>>>,
     last_notification_time: &Arc<AtomicU64>,
     db: &Option<Arc<Mutex<archive::Archive>>>,
-    sse_tx: &Option<tokio::sync::broadcast::Sender<String>>,
+    sse_bus: &Option<Arc<sse::SseBus>>,
 ) {
     println!("\x1b[36m[CATCHUP] Starting catch-up from {}s ago\x1b[0m",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(since));
@@ -704,8 +720,8 @@ async fn run_catchup(
             if tp.is_empty() || tp.contains(&notif.sender) {
                 let sender_display = notif.sender[..8.min(notif.sender.len())].to_string();
                 let json = print_notification(&notif, &sender_display);
-                if let Some(ref tx) = sse_tx {
-                    let _ = tx.send(json);
+                if let Some(ref bus) = sse_bus {
+                    bus.publish(json);
                 }
                 if let Some(ref db_arc) = db {
                     let db_lock = db_arc.lock().unwrap();
@@ -735,56 +751,12 @@ async fn run_catchup(
 
 //Main ---------------------------------------------------------------------------------------------
 fn main() -> anyhow::Result<()> {
-    if let Some(early_exit) = detect_early_exit() {
-        match early_exit {
-            EarlyExit::Help => {
-                CliArgs::command().print_help()?;
-                println!();
-            }
-            EarlyExit::Version => {
-                println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-            }
-        }
-        return Ok(());
-    }
-
     let args = CliArgs::parse();
-    if args.version {
-        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async_main(args))
-}
-
-#[derive(Copy, Clone)]
-enum EarlyExit {
-    Help,
-    Version,
-}
-
-fn detect_early_exit() -> Option<EarlyExit> {
-    let mut wants_help = false;
-    let mut wants_version = false;
-    for arg in std::env::args_os().skip(1) {
-        if let Some(arg) = arg.to_str() {
-            match arg {
-                "--help" | "-h" => wants_help = true,
-                "--version" | "-v" | "-V" => wants_version = true,
-                _ => {}
-            }
-        }
-    }
-    if wants_help {
-        Some(EarlyExit::Help)
-    } else if wants_version {
-        Some(EarlyExit::Version)
-    } else {
-        None
-    }
 }
 
 async fn async_main(args: CliArgs) -> anyhow::Result<()> {
@@ -882,13 +854,19 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     let catchup_enabled = args.catchup_enabled.unwrap_or(false);
 
     let sse_enabled = args.sse_enabled.unwrap_or(false);
-    let sse_bind_addr: std::net::SocketAddr = args.sse_bind_addr
-        .parse()
-        .unwrap_or_else(|e| {
-            eprintln!("\x1b[35m[WARN] Invalid SSE_BIND_ADDR, using default: {}\x1b[0m", e);
-            DEFAULT_SSE_BIND_ADDR.parse().unwrap()
-        });
+    // Parsed and range-checked by clap (`SSE_BIND_ADDR` / `SSE_BUFFER_SIZE`),
+    // so a bad value is a startup error rather than a silent fallback.
+    let sse_bind_addr = args.sse_bind_addr;
     let sse_buffer_size: usize = args.sse_buffer_size;
+    let isolation_check_interval: u64 = args.isolation_check_interval;
+    let isolation_min_unique_peers: usize = args.isolation_min_unique_peers;
+    // Used by the reconnect task to decide when a series of reconnects has
+    // stabilized. Zero disables the detector, not this stability window.
+    let reconnect_stability_interval = if isolation_check_interval == 0 {
+        DEFAULT_ISOLATION_CHECK_INTERVAL_SECS
+    } else {
+        isolation_check_interval
+    };
 
     let friendly_name: Option<String> = args.node_friendly_name
         .map(|s| s.trim().to_string())
@@ -905,7 +883,19 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     println!("  Topic: \"{}\"", TOPIC_STRING);
     println!("  Archive:      {}", if archive_enabled { &archive_path } else { "disabled" });
     println!("  Catch-up:     {}", if catchup_enabled { "enabled" } else { "disabled" });
-    println!("  SSE:          {}", if sse_enabled { format!("{}", sse_bind_addr) } else { "disabled".to_string() });
+    if sse_enabled {
+        println!("  SSE:          {} (replay buffer: {})", sse_bind_addr, sse_buffer_size);
+    } else {
+        println!("  SSE:          disabled");
+    }
+    if isolation_check_interval == 0 || isolation_min_unique_peers == 0 {
+        println!("  Isolation:    disabled");
+    } else {
+        println!(
+            "  Isolation:    reconnect if <{} unique peers per {}s",
+            isolation_min_unique_peers, isolation_check_interval
+        );
+    }
     if let Some(ref name) = friendly_name {
         println!("  Friendly name: {}", name);
     }
@@ -920,9 +910,10 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     }
     println!("  Trusted monitors: {}", trusted_monitors.read().unwrap().len());
 
-    // Start SSE server if enabled
-    let sse_tx: Option<tokio::sync::broadcast::Sender<String>> = if sse_enabled {
-        Some(sse::start_sse_server(sse_bind_addr, sse_buffer_size))
+    // Start SSE server if enabled. Binding is awaited before the rest of the
+    // app starts, so an unavailable port aborts startup.
+    let sse_bus: Option<Arc<sse::SseBus>> = if sse_enabled {
+        Some(sse::start_sse_server(sse_bind_addr, sse_buffer_size).await?)
     } else {
         None
     };
@@ -1278,7 +1269,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         let reconnect_last_notif = last_notification_time.clone();
         let reconnect_peer_names = peer_names.clone();
         let reconnect_db = db.clone();
-        let reconnect_sse_tx = sse_tx.clone();
+        let reconnect_sse_bus = sse_bus.clone();
         let reconnect_notif_count = notifications_received.clone();
         let reconnect_receive_generation = receive_generation.clone();
         tokio::spawn(async move {
@@ -1302,7 +1293,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                 if !(failures >= RECONNECT_AFTER_FAILURES || requested || forced) {
                     // No reconnect needed this cycle — gossip is stable
                     if consecutive_reconnects > 0
-                        && last_reconnect.elapsed() > std::time::Duration::from_secs(ISOLATION_CHECK_INTERVAL_SECS)
+                        && last_reconnect.elapsed() > std::time::Duration::from_secs(reconnect_stability_interval)
                     {
                         consecutive_reconnects = 0;
                     }
@@ -1436,7 +1427,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                                     reconnect_db.clone(),
                                     Arc::new(Mutex::new(None)),
                                     reconnect_peer_names.clone(),
-                                    reconnect_sse_tx.clone(),
+                                    reconnect_sse_bus.clone(),
                                     reconnect_notif_count.clone(),
                                     reconnect_failures.clone(),
                                     reconnect_requested.clone(),
@@ -1478,7 +1469,9 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     }
 
     // --- Isolation detection: trigger reconnect if too few unique source peers ---
-    {
+    if isolation_check_interval == 0 || isolation_min_unique_peers == 0 {
+        println!("  Isolation detector disabled (interval/min peers is 0)");
+    } else {
         let iso_unique_sources = unique_sources.clone();
         let iso_notifs = notifications_received.clone();
         let iso_failures = broadcast_failures.clone();
@@ -1487,9 +1480,9 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         let iso_shutdown = shutdown_flag.clone();
         tokio::spawn(async move {
             // Skip the first check to allow the swarm to stabilize after startup
-            tokio::time::sleep(std::time::Duration::from_secs(ISOLATION_CHECK_INTERVAL_SECS)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(isolation_check_interval)).await;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(ISOLATION_CHECK_INTERVAL_SECS)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(isolation_check_interval)).await;
                 if iso_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1506,11 +1499,11 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                     continue;
                 }
 
-                if peer_count < ISOLATION_MIN_UNIQUE_PEERS {
+                if peer_count < isolation_min_unique_peers {
                     eprintln!(
                         "\x1b[1;31m[ISOLATION] Only {} unique source peers in last {}s (min: {}). \
                          Gossip topology may be isolated — triggering full reconnect.\x1b[0m",
-                        peer_count, ISOLATION_CHECK_INTERVAL_SECS, ISOLATION_MIN_UNIQUE_PEERS
+                        peer_count, isolation_check_interval, isolation_min_unique_peers
                     );
                     iso_failures.store(RECONNECT_AFTER_FAILURES, Ordering::Relaxed);
                     iso_requested.store(true, Ordering::Relaxed);
@@ -1518,7 +1511,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                 } else {
                     println!(
                         "\x1b[90m[ISOLATION] Topology OK: {} unique source peers in last {}s\x1b[0m",
-                        peer_count, ISOLATION_CHECK_INTERVAL_SECS
+                        peer_count, isolation_check_interval
                     );
                 }
             }
@@ -1589,7 +1582,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         let catchup_trusted = trusted_publishers.clone();
         let catchup_last = last_notification_time.clone();
         let catchup_db = db.clone();
-        let catchup_sse_tx = sse_tx.clone();
+        let catchup_sse_bus = sse_bus.clone();
 
         let since = if let Some(ref db_arc) = db {
             let db_lock = db_arc.lock().unwrap();
@@ -1617,7 +1610,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                 &catchup_trusted,
                 &catchup_last,
                 &catchup_db,
-                &catchup_sse_tx,
+                &catchup_sse_bus,
             ).await;
         });
 
@@ -1637,7 +1630,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         db.clone(),
         neighbor_tx_for_event.clone(),
         peer_names.clone(),
-        sse_tx.clone(),
+        sse_bus.clone(),
         notifications_received.clone(),
         broadcast_failures.clone(),
         reconnect_requested.clone(),
@@ -1677,7 +1670,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
 }
 
 //Incoming Iroh gossip event handler
-fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_tx: &Option<tokio::sync::broadcast::Sender<String>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, u64>>>) {
+fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_bus: &Option<Arc<sse::SseBus>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, u64>>>) {
     match event {
         Event::Received(msg) => {
             let raw = &msg.content[..];
@@ -1837,8 +1830,8 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                                 }
                             };
                             let json = print_notification(&notif, &sender_display);
-                            if let Some(ref tx) = sse_tx {
-                                let _ = tx.send(json);
+                            if let Some(ref bus) = sse_bus {
+                                bus.publish(json);
                             }
                             if let Some(ref db_arc) = db {
                                 let db_lock = db_arc.lock().unwrap();
@@ -1939,21 +1932,79 @@ fn print_peer_table(names: &HashMap<String, PeerNameEntry>) {
     println!("\x1b[36m---\x1b[0m");
 }
 
-// Compare two semver-style version strings (e.g. "0.1.4").
-// Returns true if `remote` is strictly newer than `local`.
+// Compare two semver-style version strings (e.g. "0.1.4" or "0.15.1-alpha.3").
+// Returns true if `remote` is strictly newer than `local`. Build metadata is
+// ignored; a release outranks any pre-release of the same core version.
 fn version_is_newer(remote: &str, local: &str) -> bool {
-    let parse = |s: &str| -> Vec<u64> {
-        s.split('.').filter_map(|p| p.parse().ok()).collect()
-    };
-    let r = parse(remote);
-    let l = parse(local);
-    for i in 0..r.len().max(l.len()) {
-        let rv = r.get(i).copied().unwrap_or(0);
-        let lv = l.get(i).copied().unwrap_or(0);
-        if rv > lv { return true; }
-        if rv < lv { return false; }
+    compare_versions(remote, local) == std::cmp::Ordering::Greater
+}
+
+fn compare_versions(remote: &str, local: &str) -> std::cmp::Ordering {
+    let (r_core, r_pre) = parse_version(remote);
+    let (l_core, l_pre) = parse_version(local);
+
+    for i in 0..r_core.len().max(l_core.len()) {
+        let rv = r_core.get(i).copied().unwrap_or(0);
+        let lv = l_core.get(i).copied().unwrap_or(0);
+        match rv.cmp(&lv) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
     }
-    false
+
+    match (r_pre, l_pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        // A release is newer than any pre-release with the same core version.
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(r), Some(l)) => compare_prerelease(&r, &l),
+    }
+}
+
+fn parse_version(version: &str) -> (Vec<u64>, Option<Vec<String>>) {
+    let version = version.trim().trim_start_matches('v');
+    // Build metadata (`+...`) does not affect precedence.
+    let version = version.split('+').next().unwrap_or(version);
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let core: Vec<u64> = core
+        .split('.')
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect();
+    let pre = pre
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split('.').map(str::to_string).collect());
+    (core, pre)
+}
+
+fn compare_prerelease(remote: &[String], local: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    for i in 0..remote.len().max(local.len()) {
+        match (remote.get(i), local.get(i)) {
+            (None, None) => return Ordering::Equal,
+            // A shorter pre-release list is lower when all preceding
+            // identifiers are equal (alpha < alpha.1).
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(r), Some(l)) => {
+                let ordering = match (r.parse::<u64>(), l.parse::<u64>()) {
+                    // Numeric identifiers compare numerically.
+                    (Ok(rn), Ok(ln)) => rn.cmp(&ln),
+                    // Numeric identifiers rank below alphanumeric ones.
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => r.cmp(l),
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+        }
+    }
+    Ordering::Equal
 }
 
 // Load trusted keys from a text file (one hex pubkey per line, # comments allowed).
@@ -2193,6 +2244,14 @@ fn save_peer_if_new(path: &str, node_id: &iroh::EndpointId, my_node_id: &iroh::E
 //So we can be the same node identity every time
 fn load_or_create_node_key(path: &str) -> anyhow::Result<SecretKey> {
     if Path::new(path).exists() {
+        if path == DEFAULT_NODE_KEY_FILE {
+            eprintln!(
+                "\x1b[33m[WARN] Using the committed sample node key '{}' — its private key is \
+                 public and test-only. Set IROH_NODE_KEY_FILE (or --iroh-node-key-file) to a \
+                 private path for a real deployment.\x1b[0m",
+                path
+            );
+        }
         let raw = fs::read(path)?;
         // Try string-based parse first (backward compat with iroh 0.32 format)
         if let Ok(s) = std::str::from_utf8(&raw) {
@@ -2213,10 +2272,30 @@ fn load_or_create_node_key(path: &str) -> anyhow::Result<SecretKey> {
                 fs::create_dir_all(parent)?;
             }
         }
-        fs::write(path, key.to_bytes())?;
+        write_node_key_file(path, &key.to_bytes())?;
         println!("  Generated new iroh node key -> {}", path);
         Ok(key)
     }
+}
+
+/// Write a new node key with owner-only permissions. The explicit permission
+/// reset also covers a restrictive-but-not-0600 umask.
+fn write_node_key_file(path: &str, bytes: &[u8; 32]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 /// Spawn an async task that processes incoming gossip events. Called on startup
@@ -2231,7 +2310,7 @@ fn spawn_receive_task(
     db: Option<Arc<Mutex<archive::Archive>>>,
     neighbor_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>,
     peer_names: Arc<RwLock<HashMap<String, PeerNameEntry>>>,
-    sse_tx: Option<tokio::sync::broadcast::Sender<String>>,
+    sse_bus: Option<Arc<sse::SseBus>>,
     notifications_received: Arc<AtomicU64>,
     reconnect_failures: Arc<AtomicU64>,
     reconnect_requested: Arc<AtomicBool>,
@@ -2351,7 +2430,7 @@ fn spawn_receive_task(
                     &db,
                     &neighbor_tx,
                     &peer_names,
-                    &sse_tx,
+                    &sse_bus,
                     &notifications_received,
                     &last_seq_per_sender,
                 ),
@@ -2508,5 +2587,117 @@ mod tests {
         assert_eq!(choose_discriminator(None, None, s("p")), s("p"));
         assert_eq!(choose_discriminator(s(""), s(""), s("p")), s("p"));
         assert_eq!(choose_discriminator(None, None, None), None);
+    }
+
+    #[test]
+    fn clap_handles_help_and_version_without_an_argv_pre_scan() {
+        for flag in ["--help", "-h"] {
+            let err = CliArgs::try_parse_from(["podping-gossipwatcher", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "flag {flag}");
+        }
+        for flag in ["--version", "-V", "-v"] {
+            let err = CliArgs::try_parse_from(["podping-gossipwatcher", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion, "flag {flag}");
+        }
+    }
+
+    #[test]
+    fn cli_rejects_zero_and_oversized_sse_buffers() {
+        for value in ["0", "999999999"] {
+            let err = CliArgs::try_parse_from([
+                "podping-gossipwatcher",
+                "--sse-buffer-size",
+                value,
+            ])
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "SSE_BUFFER_SIZE={value} should be rejected"
+            );
+        }
+        assert!(CliArgs::try_parse_from([
+            "podping-gossipwatcher",
+            "--sse-buffer-size",
+            "1000"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn cli_rejects_invalid_sse_bind_addr() {
+        let err = CliArgs::try_parse_from([
+            "podping-gossipwatcher",
+            "--sse-bind-addr",
+            "not-an-address",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn cli_accepts_isolation_settings() {
+        let args = CliArgs::try_parse_from([
+            "podping-gossipwatcher",
+            "--isolation-check-interval",
+            "60",
+            "--isolation-min-unique-peers",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(args.isolation_check_interval, 60);
+        assert_eq!(args.isolation_min_unique_peers, 1);
+    }
+
+    #[test]
+    fn release_version_outranks_its_prerelease() {
+        assert!(version_is_newer("0.15.1", "0.15.1-alpha.3"));
+        assert!(!version_is_newer("0.15.1-alpha.3", "0.15.1"));
+        assert!(version_is_newer("0.15.1", "0.15.1-rc.1"));
+        assert!(version_is_newer("0.16.0-alpha.1", "0.15.1"));
+        assert!(!version_is_newer("0.15.0", "0.15.1"));
+    }
+
+    #[test]
+    fn prerelease_identifiers_follow_semver_ordering() {
+        assert!(version_is_newer("0.15.1-alpha.10", "0.15.1-alpha.3"));
+        assert!(!version_is_newer("0.15.1-alpha.3", "0.15.1-alpha.10"));
+        assert!(version_is_newer("0.15.1-beta", "0.15.1-alpha.9"));
+        assert!(!version_is_newer("0.15.1-alpha", "0.15.1-alpha.1"));
+        assert!(version_is_newer("0.15.1-alpha.1", "0.15.1-alpha"));
+        // Numeric identifiers rank below alphanumeric identifiers.
+        assert!(version_is_newer("0.15.1-alpha.x", "0.15.1-alpha.9"));
+    }
+
+    #[test]
+    fn build_metadata_and_leading_v_do_not_affect_precedence() {
+        assert!(!version_is_newer("0.15.1+build.5", "0.15.1"));
+        assert!(!version_is_newer("0.15.1", "0.15.1+build.5"));
+        assert!(version_is_newer("v0.16.0", "0.15.1"));
+    }
+
+    #[test]
+    fn newly_created_node_key_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "podping-node-key-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = path.to_str().unwrap();
+
+        let key = load_or_create_node_key(path).unwrap();
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // The existing file is loaded rather than replaced.
+        let reloaded = load_or_create_node_key(path).unwrap();
+        assert_eq!(key.to_bytes(), reloaded.to_bytes());
+
+        fs::remove_file(path).unwrap();
     }
 }

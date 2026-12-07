@@ -80,13 +80,27 @@ const POLL_INTERVAL_MS: u64 = 500;
 const RECYCLE_GRACE_SECS: u64 = 60;
 const RESTART_COUNT_ENV: &str = "PODPING_WATCHDOG_RESTARTS";
 
+/// Runtime page size, used to convert `/proc/self/statm` pages to bytes.
+/// Falls back to 4096 if `sysconf` fails, but honours 16K/64K-page kernels
+/// (notably arm64) instead of overestimating RSS.
+fn page_size_bytes() -> u64 {
+    #[cfg(unix)]
+    {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 {
+            return size as u64;
+        }
+    }
+    4096
+}
+
 /// Read process resident set size in bytes. Returns 0 on non-Linux or read failure.
 pub fn read_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
             if let Some(pages) = s.split_whitespace().nth(1).and_then(|p| p.parse::<u64>().ok()) {
-                return pages * 4096;
+                return pages * page_size_bytes();
             }
         }
         0
@@ -230,6 +244,25 @@ mod tests {
     use super::*;
 
     const GB: u64 = 1024 * MB;
+
+    #[test]
+    fn page_size_is_a_plausible_power_of_two() {
+        let size = page_size_bytes();
+        assert!(size.is_power_of_two(), "page size {size} is not a power of two");
+        assert!(size >= 4096, "page size {size} is unexpectedly small");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rss_uses_runtime_page_size() {
+        let rss = read_rss_bytes();
+        assert!(rss > 0, "expected a readable RSS value on Linux");
+        assert_eq!(
+            rss % page_size_bytes(),
+            0,
+            "RSS must be a whole number of runtime pages"
+        );
+    }
 
     #[test]
     fn parses_meminfo_total_to_bytes() {
