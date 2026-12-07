@@ -1700,26 +1700,25 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                             if let Some(wd) = announce.watchdog_restarts { s.push_str(&format!(" wd={}", wd)); }
                             if let Some(ep) = announce.endpoint_resets { s.push_str(&format!(" ep={}", ep)); }
                             if let (Some(d), Some(r)) = (announce.neighbors_direct, announce.neighbors_relayed) { s.push_str(&format!(" d/r={}/{}", d, r)); }
-                            if let Some(ref iv) = announce.iroh_version { s.push_str(&format!(" iroh={}", iv)); }
-                            if let Some(ref os) = announce.os { s.push_str(&format!(" {}", os)); }
-                            if let Some(ref arch) = announce.arch { s.push_str(&format!("/{}", arch)); }
-                            if let Some(ref bt) = announce.build_type { s.push_str(&format!("/{}", bt)); }
+                            if let Some(ref iv) = announce.iroh_version { s.push_str(&format!(" iroh={}", sanitize_remote_display(iv))); }
+                            if let Some(ref os) = announce.os { s.push_str(&format!(" {}", sanitize_remote_display(os))); }
+                            if let Some(ref arch) = announce.arch { s.push_str(&format!("/{}", sanitize_remote_display(arch))); }
+                            if let Some(ref bt) = announce.build_type { s.push_str(&format!("/{}", sanitize_remote_display(bt))); }
                             s.push(']');
                             s
                         }
                         _ => String::new(),
                     };
+                    let display_node_id = sanitize_remote_display(&announce.node_id);
+                    let display_version = sanitize_remote_display(&announce.version);
                     if let Some(ref name) = announce.friendly_name {
                         let display_name = sanitize_friendly_name(name);
-                        println!("\x1b[33m[ANNOUNCE] PeerAnnounce from \"{}\" ({}) v{}{}\x1b[0m", display_name, announce.node_id, announce.version, metrics_str);
+                        println!("\x1b[33m[ANNOUNCE] PeerAnnounce from \"{}\" ({}) v{}{}\x1b[0m", display_name, display_node_id, display_version, metrics_str);
                     } else {
-                        println!("\x1b[33m[ANNOUNCE] PeerAnnounce from {} v{}{}\x1b[0m", announce.node_id, announce.version, metrics_str);
+                        println!("\x1b[33m[ANNOUNCE] PeerAnnounce from {} v{}{}\x1b[0m", display_node_id, display_version, metrics_str);
                     }
                     if version_is_newer(&announce.version, env!("CARGO_PKG_VERSION")) {
-                        println!("\x1b[1;41;37m *** A newer version (v{}) is available! You are running v{}. Please upgrade. *** \x1b[0m", announce.version, env!("CARGO_PKG_VERSION"));
-                    }
-                    if let Ok(node_id) = announce.node_id.parse() {
-                        save_peer_if_new(peers_file, &node_id, my_node_id);
+                        println!("\x1b[1;41;37m *** A newer version (v{}) is available! You are running v{}. Please upgrade. *** \x1b[0m", display_version, env!("CARGO_PKG_VERSION"));
                     }
                     {
                         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
@@ -1729,7 +1728,9 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                         if let Some(ref name) = announce.friendly_name {
                             let sanitized = sanitize_friendly_name(name);
                             if !sanitized.is_empty() {
-                                changed = upsert_peer_name(&mut names, &announce.node_id, &sanitized, now);
+                                if let Some(node_id) = validated_announce_node_id(&announce.node_id, &msg.delivered_from) {
+                                    changed = upsert_peer_name(&mut names, &node_id.to_string(), &sanitized, now);
+                                }
                             }
                         }
                         if pruned > 0 {
@@ -1765,7 +1766,7 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                     };
 
                     if !is_trusted {
-                        println!("\x1b[33m[ENDORSE] PeerEndorse from untrusted sender {}, ignoring\x1b[0m", &sender[..8.min(sender.len())]);
+                        println!("\x1b[33m[ENDORSE] PeerEndorse from untrusted sender {}, ignoring\x1b[0m", sender_prefix(&sender));
                         return;
                     }
 
@@ -1777,7 +1778,9 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                             // Store under both sender pubkey (for notification display)
                             // and node_id (for peer table consistency)
                             let mut changed = upsert_peer_name(&mut names, &sender, &sanitized, now);
-                            changed |= upsert_peer_name(&mut names, &announce.node_id, &sanitized, now);
+                            if let Ok(node_id) = announce.node_id.parse::<iroh::EndpointId>() {
+                                changed |= upsert_peer_name(&mut names, &node_id.to_string(), &sanitized, now);
+                            }
                             if changed {
                                 print_peer_table(&names);
                             }
@@ -1920,20 +1923,55 @@ fn print_notification(notif: &GossipNotification, sender_display: &str) -> Strin
     json_string
 }
 
-// Sanitize a friendly name received from a remote peer: strip control chars, limit to 64 chars
+/// Longest remote-origin string kept for terminal/log display.
+const REMOTE_DISPLAY_MAX_CHARS: usize = 256;
+
+/// Sanitize a remote-origin string for terminal/log display. Control
+/// characters are escaped so they can never emit ANSI sequences or newlines,
+/// and the output is capped to bound log size.
+fn sanitize_remote_display(input: &str) -> String {
+    sanitize_remote_display_capped(input, REMOTE_DISPLAY_MAX_CHARS)
+}
+
+fn sanitize_remote_display_capped(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in input.chars() {
+        for escaped in c.escape_debug() {
+            if used >= max_chars {
+                return out;
+            }
+            out.push(escaped);
+            used += 1;
+        }
+    }
+    out
+}
+
+/// Short, sanitized display form of a sender pubkey (or arbitrary claimed
+/// sender string). Character-based so non-ASCII input can never split a
+/// UTF-8 boundary.
+fn sender_prefix(sender: &str) -> String {
+    sanitize_remote_display_capped(sender, 8)
+}
+
+fn display_sender(sender: &str, names: &HashMap<String, PeerNameEntry>) -> String {
+    let prefix = sender_prefix(sender);
+    match names.get(sender) {
+        Some(entry) => format!("\"{}\" ({prefix})", entry.name),
+        None => prefix,
+    }
+}
+
+// Sanitize a friendly name received from a remote peer: escape control chars, limit to 64 chars
 fn sanitize_friendly_name(name: &str) -> String {
-    name.chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect::<String>()
-        .trim()
-        .to_string()
+    sanitize_remote_display_capped(name, 64).trim().to_string()
 }
 
 fn print_peer_table(names: &HashMap<String, PeerNameEntry>) {
     println!("\x1b[36m--- Known peers ({}) ---\x1b[0m", names.len());
     for (key, entry) in names {
-        let short_key = &key[..16.min(key.len())];
+        let short_key = sanitize_remote_display_capped(key, 16);
         println!("\x1b[36m  \"{}\"  -> {}...\x1b[0m", entry.name, short_key);
     }
     println!("\x1b[36m---\x1b[0m");
@@ -2156,6 +2194,22 @@ fn choose_discriminator(
         .find(|s| !s.is_empty())
 }
 
+/// Only trust an announced node ID when it matches the transport-authenticated
+/// peer that delivered the gossip message. Relayed announces may still be
+/// displayed, but their claimed ID must not be persisted or used as a peer-table
+/// key: only `NeighborUp` and matching direct announces are authenticated.
+fn validated_announce_node_id(
+    announced: &str,
+    delivered_from: &iroh::EndpointId,
+) -> Option<iroh::EndpointId> {
+    let node_id: iroh::EndpointId = announced.parse().ok()?;
+    if node_id == *delivered_from {
+        Some(node_id)
+    } else {
+        None
+    }
+}
+
 //Record a peer sighting in the known-peers file: new peers append, re-sighted
 //peers move to the end (LRU) so churn from ephemeral nodes can't evict stable peers.
 fn save_peer_if_new(path: &str, node_id: &iroh::EndpointId, my_node_id: &iroh::EndpointId) {
@@ -2314,7 +2368,7 @@ fn spawn_receive_task(
                                                         if !peers.is_empty() {
                                                             println!(
                                                                 "\x1b[1;36m[SUGGEST] Received peer suggestion from trusted monitor {}: joining {} peers (reason: {})\x1b[0m",
-                                                                &suggest.sender[..8], peers.len(), suggest.reason
+                                                                sender_prefix(&suggest.sender), peers.len(), sanitize_remote_display(&suggest.reason)
                                                             );
                                                             let sender = shared_sender.read().await;
                                                             if let Err(e) = join_peers_timeout(&sender, peers).await {
