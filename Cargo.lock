@@ -2532,6 +2532,7 @@ dependencies = [
  "anyhow",
  "axum",
  "blake3",
+ "bytes",
  "clap",
  "ed25519-dalek",
  "futures-lite",
