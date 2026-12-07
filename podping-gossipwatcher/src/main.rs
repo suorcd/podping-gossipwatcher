@@ -89,6 +89,10 @@ struct CliArgs {
     #[arg(long, env = "TRUSTED_MONITORS_FILE", default_value = DEFAULT_TRUSTED_MONITORS_FILE)]
     trusted_monitors_file: String,
 
+    #[arg(long, env = "ALLOW_UNTRUSTED", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true",
+        help = "Accept any notification with a valid ed25519 signature, even if its sender is not in the trusted-publishers file. Never accepts unsigned notifications.")]
+    allow_untrusted: Option<bool>,
+
     #[arg(long, env = "PEER_ANNOUNCE_INTERVAL", default_value_t = DEFAULT_PEER_ANNOUNCE_INTERVAL)]
     peer_announce_interval: u64,
 
@@ -592,6 +596,7 @@ async fn run_catchup(
     bootstrap_str: &str,
     neighbor_rx: &mut tokio::sync::mpsc::Receiver<iroh::EndpointId>,
     trusted_publishers: &Arc<RwLock<HashSet<String>>>,
+    allow_untrusted: bool,
     last_notification_time: &Arc<AtomicU64>,
     db: &Option<Arc<Mutex<archive::Archive>>>,
     sse_tx: &Option<tokio::sync::broadcast::Sender<String>>,
@@ -699,36 +704,39 @@ async fn run_catchup(
             break;
         }
 
-        if let Ok(notif) = serde_json::from_slice::<GossipNotification>(&payload) {
+        let authorized = {
             let tp = trusted_publishers.read().unwrap();
-            if tp.is_empty() || tp.contains(&notif.sender) {
-                let sender_display = notif.sender[..8.min(notif.sender.len())].to_string();
-                let json = print_notification(&notif, &sender_display);
-                if let Some(ref tx) = sse_tx {
-                    let _ = tx.send(json);
-                }
-                if let Some(ref db_arc) = db {
-                    let db_lock = db_arc.lock().unwrap();
-                    match db_lock.store(
-                        &payload,
-                        &notif.sender,
-                        &notif.medium,
-                        &notif.reason,
-                        notif.timestamp,
-                        notif.iris.len(),
-                    ) {
-                        Ok(true) => println!("\x1b[36m[ARCHIVE] Stored (catchup)\x1b[0m"),
-                        Ok(false) => {}
-                        Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
-                    }
-                }
-                count += 1;
+            parse_authorized_notification(&payload, &tp, allow_untrusted)
+        };
+        if let Some(notif) = authorized {
+            let sender_display = sender_prefix(&notif.sender);
+            let json = print_notification(&notif, &sender_display);
+            if let Some(ref tx) = sse_tx {
+                let _ = tx.send(json);
             }
+            if let Some(ref db_arc) = db {
+                let db_lock = db_arc.lock().unwrap();
+                match db_lock.store(
+                    &payload,
+                    &notif.sender,
+                    &notif.medium,
+                    &notif.reason,
+                    notif.timestamp,
+                    notif.iris.len(),
+                ) {
+                    Ok(true) => println!("\x1b[36m[ARCHIVE] Stored (catchup)\x1b[0m"),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
+                }
+            }
+            count += 1;
         }
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    last_notification_time.store(now, Ordering::Relaxed);
+    if count > 0 {
+        last_notification_time.store(now, Ordering::Relaxed);
+    }
     println!("\x1b[32m[CATCHUP] Catch-up complete: received {} notifications\x1b[0m", count);
     conn.close(0u32.into(), b"catchup complete");
 }
@@ -856,11 +864,23 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     let archive_enabled = args.archive_enabled.unwrap_or(false);
     let archive_path = args.archive_path;
 
-    let trusted_publishers = Arc::new(RwLock::new(load_trusted_publishers(&trusted_publishers_file)));
+    let allow_untrusted = args.allow_untrusted.unwrap_or(false);
+    let trusted_publishers = Arc::new(RwLock::new(resolve_trusted_publishers(
+        &trusted_publishers_file,
+        allow_untrusted,
+    )?));
 
     let trusted_monitors_file = args.trusted_monitors_file;
     let trusted_monitors: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(
-        load_trusted_keys(&trusted_monitors_file)
+        // Monitors only gate optional topology suggestions, so an unusable file
+        // disables them (fail closed) instead of preventing startup.
+        match load_trusted_keys(&trusted_monitors_file) {
+            Ok(keys) => keys,
+            Err(e) => {
+                eprintln!("\x1b[33m[WARN] {e}; trusted monitors disabled\x1b[0m");
+                HashSet::new()
+            }
+        }
     ));
 
     // Optionally open SQLite archive
@@ -912,10 +932,16 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     println!("  Trusted publishers file: {}", trusted_publishers_file);
     {
         let tp = trusted_publishers.read().unwrap();
-        if tp.is_empty() {
-            println!("  Trusted publisher filter: disabled (accepting all)");
+        if allow_untrusted {
+            println!("  Trust policy: allow-untrusted (any valid ed25519 signature is accepted)");
+        } else if tp.is_empty() {
+            println!("  Trust policy: deny-all (trusted publishers file contains no keys)");
+            eprintln!(
+                "\x1b[33m[WARN] No trusted publishers configured; all notifications will be rejected. Populate {} or pass --allow-untrusted to accept any valid signature.\x1b[0m",
+                trusted_publishers_file
+            );
         } else {
-            println!("  Trusted publisher filter: {} senders", tp.len());
+            println!("  Trust policy: trusted publishers only ({} senders)", tp.len());
         }
     }
     println!("  Trusted monitors: {}", trusted_monitors.read().unwrap().len());
@@ -1275,6 +1301,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         let reconnect_my_node_id = my_node_id;
         let reconnect_trusted = trusted_publishers.clone();
         let reconnect_trusted_file = trusted_publishers_file.clone();
+        let reconnect_allow_untrusted = allow_untrusted;
         let reconnect_last_notif = last_notification_time.clone();
         let reconnect_peer_names = peer_names.clone();
         let reconnect_db = db.clone();
@@ -1432,6 +1459,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                                     reconnect_my_node_id,
                                     reconnect_trusted.clone(),
                                     reconnect_trusted_file.clone(),
+                                    reconnect_allow_untrusted,
                                     reconnect_last_notif.clone(),
                                     reconnect_db.clone(),
                                     Arc::new(Mutex::new(None)),
@@ -1587,6 +1615,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         let catchup_peers_file = peers_file.clone();
         let catchup_bootstrap_str = bootstrap_peer_ids_str.clone();
         let catchup_trusted = trusted_publishers.clone();
+        let catchup_allow_untrusted = allow_untrusted;
         let catchup_last = last_notification_time.clone();
         let catchup_db = db.clone();
         let catchup_sse_tx = sse_tx.clone();
@@ -1615,6 +1644,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                 &catchup_bootstrap_str,
                 &mut neighbor_rx,
                 &catchup_trusted,
+                catchup_allow_untrusted,
                 &catchup_last,
                 &catchup_db,
                 &catchup_sse_tx,
@@ -1633,6 +1663,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
         my_node_id,
         trusted_publishers.clone(),
         trusted_publishers_file.clone(),
+        allow_untrusted,
         last_notification_time.clone(),
         db.clone(),
         neighbor_tx_for_event.clone(),
@@ -1677,7 +1708,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
 }
 
 //Incoming Iroh gossip event handler
-fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_tx: &Option<tokio::sync::broadcast::Sender<String>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, u64>>>) {
+fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_tx: &Option<tokio::sync::broadcast::Sender<String>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, u64>>>, unique_sources: &Arc<Mutex<HashSet<String>>>, allow_untrusted: bool) {
     match event {
         Event::Received(msg) => {
             let raw = &msg.content[..];
@@ -1793,15 +1824,27 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                         {
                             let mut tp = trusted_publishers.write().unwrap();
                             for key in node_list {
+                                let Some(key) = normalize_trusted_key(key) else {
+                                    eprintln!(
+                                        "\x1b[35m[WARN] PeerEndorse from {} contained an invalid key, ignoring\x1b[0m",
+                                        sender_prefix(&sender)
+                                    );
+                                    continue;
+                                };
                                 if tp.insert(key.clone()) {
                                     added += 1;
-                                    println!("\x1b[32m[ENDORSE] Added trusted publisher {} (endorsed by {})\x1b[0m", &key[..8.min(key.len())], &sender[..8.min(sender.len())]);
+                                    println!("\x1b[32m[ENDORSE] Added trusted publisher {} (endorsed by {})\x1b[0m", sender_prefix(&key), sender_prefix(&sender));
                                 }
                             }
                         }
                         if added > 0 {
                             let tp = trusted_publishers.read().unwrap();
-                            save_trusted_publishers(trusted_publishers_file, &tp);
+                            if let Err(e) = save_trusted_publishers(trusted_publishers_file, &tp) {
+                                eprintln!(
+                                    "\x1b[35m[WARN] Failed to persist trusted publishers to {}: {}\x1b[0m",
+                                    trusted_publishers_file, e
+                                );
+                            }
                             println!("\x1b[32m[ENDORSE] {} new keys added, {} total trusted publishers\x1b[0m", added, tp.len());
                         }
                     }
@@ -1810,60 +1853,69 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                 // Fall back to GossipNotification
                 match serde_json::from_slice::<GossipNotification>(raw) {
                     Ok(notif) => {
+                        let accepted = {
+                            let tp = trusted_publishers.read().unwrap();
+                            notification_is_authorized(&notif, &tp, allow_untrusted).is_ok()
+                        };
+                        if !accepted {
+                            return;
+                        }
+
+                        // Health/watchdog/isolation state is only advanced for
+                        // notifications that passed signature and trust checks.
                         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
                         last_notification_time.store(now, Ordering::Relaxed);
                         notifications_received.fetch_add(1, Ordering::Relaxed);
-                        let tp = trusted_publishers.read().unwrap();
-                        if tp.is_empty() || tp.contains(&notif.sender) {
-                            // Sequence gap detection
-                            if let Some(seq) = notif.seq {
-                                let mut last_seqs = last_seq_per_sender.lock().unwrap();
-                                if let Some(&last) = last_seqs.get(&notif.sender) {
-                                    if seq > last + 1 {
-                                        let missed = seq - last - 1;
-                                        eprintln!(
-                                            "\x1b[1;33m[SEQ] Gap from {}: expected seq {}, got {} (missed {})\x1b[0m",
-                                            &notif.sender[..8.min(notif.sender.len())],
-                                            last + 1,
-                                            seq,
-                                            missed
-                                        );
-                                    }
+                        if let Ok(mut sources) = unique_sources.lock() {
+                            sources.insert(msg.delivered_from.to_string());
+                        }
+
+                        // Sequence gap detection
+                        if let Some(seq) = notif.seq {
+                            let mut last_seqs = last_seq_per_sender.lock().unwrap();
+                            if let Some(&last) = last_seqs.get(&notif.sender) {
+                                if seq > last + 1 {
+                                    let missed = seq - last - 1;
+                                    eprintln!(
+                                        "\x1b[1;33m[SEQ] Gap from {}: expected seq {}, got {} (missed {})\x1b[0m",
+                                        sender_prefix(&notif.sender),
+                                        last + 1,
+                                        seq,
+                                        missed
+                                    );
                                 }
-                                last_seqs.insert(notif.sender.clone(), seq);
                             }
-                            let sender_display = {
-                                let names = peer_names.read().unwrap();
-                                match names.get(&notif.sender) {
-                                    Some(entry) => format!("\"{}\" ({})", entry.name, &notif.sender[..8.min(notif.sender.len())]),
-                                    None => notif.sender[..8.min(notif.sender.len())].to_string(),
-                                }
-                            };
-                            let json = print_notification(&notif, &sender_display);
-                            if let Some(ref tx) = sse_tx {
-                                let _ = tx.send(json);
-                            }
-                            if let Some(ref db_arc) = db {
-                                let db_lock = db_arc.lock().unwrap();
-                                match db_lock.store(
-                                    raw,
-                                    &notif.sender,
-                                    &notif.medium,
-                                    &notif.reason,
-                                    notif.timestamp,
-                                    notif.iris.len(),
-                                ) {
-                                    Ok(true) => println!("\x1b[36m[ARCHIVE] Stored (new)\x1b[0m"),
-                                    Ok(false) => {}
-                                    Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
-                                }
+                            last_seqs.insert(notif.sender.clone(), seq);
+                        }
+                        let sender_display = {
+                            let names = peer_names.read().unwrap();
+                            display_sender(&notif.sender, &names)
+                        };
+                        let json = print_notification(&notif, &sender_display);
+                        if let Some(ref tx) = sse_tx {
+                            let _ = tx.send(json);
+                        }
+                        if let Some(ref db_arc) = db {
+                            let db_lock = db_arc.lock().unwrap();
+                            match db_lock.store(
+                                raw,
+                                &notif.sender,
+                                &notif.medium,
+                                &notif.reason,
+                                notif.timestamp,
+                                notif.iris.len(),
+                            ) {
+                                Ok(true) => println!("\x1b[36m[ARCHIVE] Stored (new)\x1b[0m"),
+                                Ok(false) => {}
+                                Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
                             }
                         }
                     }
                     Err(e) => {
+                        let preview = String::from_utf8_lossy(raw);
                         eprintln!(
                             "\x1b[35m[WARN] failed to parse notification: {e}\n  raw: {}\x1b[0m",
-                            String::from_utf8_lossy(raw)
+                            sanitize_remote_display(&preview)
                         );
                     }
                 }
@@ -1903,6 +1955,40 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
             eprintln!("\x1b[35m[WARN] lagged — missed some messages\x1b[0m");
         }
     }
+}
+
+/// Decide whether an incoming notification may be printed, streamed, archived,
+/// or counted. The ed25519 signature is mandatory; the trusted-publisher set is
+/// an additional restriction unless `allow_untrusted` is set.
+fn notification_is_authorized(
+    notif: &GossipNotification,
+    trusted_publishers: &HashSet<String>,
+    allow_untrusted: bool,
+) -> Result<(), String> {
+    match notif.verify_signature() {
+        Ok(true) => {}
+        Ok(false) => return Err("missing signature".to_string()),
+        Err(e) => return Err(format!("invalid signature: {e}")),
+    }
+    if !allow_untrusted {
+        let sender = notif.sender.to_ascii_lowercase();
+        if !trusted_publishers.contains(&sender) {
+            return Err("sender is not a trusted publisher".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Parse and authenticate one archive-sync payload. Returns `None` for
+/// malformed payloads, missing/invalid signatures, or untrusted senders.
+fn parse_authorized_notification(
+    payload: &[u8],
+    trusted_publishers: &HashSet<String>,
+    allow_untrusted: bool,
+) -> Option<GossipNotification> {
+    let notif = serde_json::from_slice::<GossipNotification>(payload).ok()?;
+    notification_is_authorized(&notif, trusted_publishers, allow_untrusted).ok()?;
+    Some(notif)
 }
 
 //Pretty print messages
@@ -1994,42 +2080,160 @@ fn version_is_newer(remote: &str, local: &str) -> bool {
     false
 }
 
-// Load trusted keys from a text file (one hex pubkey per line, # comments allowed).
-fn load_trusted_keys(path: &str) -> HashSet<String> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect()
+#[derive(Debug)]
+enum TrustFileError {
+    Missing(String, std::io::Error),
+    Unreadable(String, std::io::Error),
+    InvalidKey { path: String, line: usize, key: String },
 }
 
-//Load trusted sender public keys from the trusted sender file
-//Returns empty HashSet if the file doesn't exist or is empty
-fn load_trusted_publishers(path: &str) -> HashSet<String> {
-    let contents = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return HashSet::new(),
-    };
-    contents
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect()
+impl std::fmt::Display for TrustFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TrustFileError::Missing(path, e) => {
+                write!(f, "trusted key file {path} not found: {e}")
+            }
+            TrustFileError::Unreadable(path, e) => {
+                write!(f, "cannot read trusted key file {path}: {e}")
+            }
+            TrustFileError::InvalidKey { path, line, key } => write!(
+                f,
+                "invalid trusted key in {path} at line {line}: \"{key}\" is not 64 hexadecimal characters"
+            ),
+        }
+    }
 }
 
-//Save trusted publishers to file (atomic overwrite)
-fn save_trusted_publishers(path: &str, peers: &HashSet<String>) {
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
+impl std::error::Error for TrustFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            TrustFileError::Missing(_, e) | TrustFileError::Unreadable(_, e) => Some(e),
+            TrustFileError::InvalidKey { .. } => None,
         }
     }
-    if let Ok(mut f) = fs::File::create(path) {
-        for key in peers {
-            let _ = writeln!(f, "{}", key);
+}
+
+/// Validate and normalise a trusted key: 64 hex characters, stored lowercase.
+fn normalize_trusted_key(key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(key.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn parse_trusted_keys(path: &str, contents: &str) -> Result<HashSet<String>, TrustFileError> {
+    let mut keys = HashSet::new();
+    for (idx, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match normalize_trusted_key(line) {
+            Some(key) => {
+                keys.insert(key);
+            }
+            None => {
+                return Err(TrustFileError::InvalidKey {
+                    path: path.to_string(),
+                    line: idx + 1,
+                    key: line.to_string(),
+                });
+            }
         }
     }
+    Ok(keys)
+}
+
+// Load trusted keys from a text file (one 64-char hex pubkey per line, # comments allowed).
+fn load_trusted_keys(path: &str) -> Result<HashSet<String>, TrustFileError> {
+    let contents = fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            TrustFileError::Missing(path.to_string(), e)
+        } else {
+            TrustFileError::Unreadable(path.to_string(), e)
+        }
+    })?;
+    parse_trusted_keys(path, &contents)
+}
+
+// Load trusted publisher public keys. A missing or unreadable configured file is
+// an error: the caller decides whether --allow-untrusted makes that acceptable.
+fn load_trusted_publishers(path: &str) -> Result<HashSet<String>, TrustFileError> {
+    load_trusted_keys(path)
+}
+
+/// Resolve startup trust policy. A missing/unreadable/malformed file fails closed
+/// unless the operator explicitly opted into accepting any valid signature.
+fn resolve_trusted_publishers(path: &str, allow_untrusted: bool) -> anyhow::Result<HashSet<String>> {
+    match load_trusted_publishers(path) {
+        Ok(keys) => Ok(keys),
+        Err(e) if allow_untrusted => {
+            eprintln!(
+                "\x1b[33m[WARN] {e}; continuing because --allow-untrusted is set\x1b[0m"
+            );
+            Ok(HashSet::new())
+        }
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "refusing to start with an unusable trusted-publishers file; fix {path} or pass --allow-untrusted"
+        ))),
+    }
+}
+
+// Save trusted publishers atomically: write a sibling temp file, fsync it, then
+// rename it over the live file. A crash can leave the old list intact but never
+// a truncated trust list.
+fn save_trusted_publishers(path: &str, peers: &HashSet<String>) -> std::io::Result<()> {
+    let path = Path::new(path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "trusted-publishers path has no file name",
+        )
+    })?;
+    let tmp_path = parent.join(format!(
+        ".{}.tmp-{}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+
+    let mut keys: Vec<&String> = peers.iter().collect();
+    keys.sort_unstable();
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        for key in &keys {
+            writeln!(f, "{}", key)?;
+        }
+        f.sync_all()
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // Keep the existing file's mode across the replacement when possible.
+    if let Ok(metadata) = fs::metadata(path) {
+        let _ = fs::set_permissions(&tmp_path, metadata.permissions());
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // Best-effort directory fsync so the rename itself survives a crash.
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 //Load known peers from a text file
@@ -2123,6 +2327,7 @@ async fn join_peers_timeout(
 /// A peer's display name plus when we last heard an announce/endorse naming it.
 /// Entries silent for longer than PEER_NAME_TTL_SECS are aged out so ephemeral
 /// node identities (e.g. containers without a persistent key) don't accumulate.
+#[derive(Clone)]
 pub struct PeerNameEntry {
     pub name: String,
     pub last_seen: u64,
@@ -2281,6 +2486,7 @@ fn spawn_receive_task(
     my_node_id: iroh::EndpointId,
     trusted_publishers: Arc<RwLock<HashSet<String>>>,
     trusted_publishers_file: String,
+    allow_untrusted: bool,
     last_notification_time: Arc<AtomicU64>,
     db: Option<Arc<Mutex<archive::Archive>>>,
     neighbor_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>,
@@ -2346,9 +2552,6 @@ fn spawn_receive_task(
                             neighbor_ids.write().unwrap().remove(&id.to_string());
                         }
                         iroh_gossip::api::Event::Received(msg) => {
-                            if let Ok(mut sources) = unique_sources.lock() {
-                                sources.insert(msg.delivered_from.to_string());
-                            }
                             // Try PeerSuggest before passing to handle_event
                             if let Ok(suggest) = serde_json::from_slice::<PeerSuggest>(&msg.content) {
                                 if suggest.msg_type == "peer_suggest" {
@@ -2408,6 +2611,8 @@ fn spawn_receive_task(
                     &sse_tx,
                     &notifications_received,
                     &last_seq_per_sender,
+                    &unique_sources,
+                    allow_untrusted,
                 ),
                 Err(e) => {
                     eprintln!("\x1b[35m[WARN] Gossip receiver error: {}\x1b[0m", e);
