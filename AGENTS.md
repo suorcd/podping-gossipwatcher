@@ -113,8 +113,12 @@ Important validation behavior:
 - `memwatch.rs` samples RSS every 500 ms, recycles the endpoint at the soft
   ceiling, and re-execs at the hard ceiling. RSS pages are converted with
   `sysconf(_SC_PAGESIZE)`, not a hard-coded 4096.
-- Archive storage and catch-up retry/backoff are owned by another workstream;
-  catch-up currently makes a single attempt after startup.
+- Archive sync is paginated and size-capped; `archive::Archive` stores
+  notification-time ordering for catch-up and can sweep rows older than
+  `ARCHIVE_RETENTION_DAYS` (0 disables). Catch-up retry/backoff is still owned
+  by the archive workstream; catch-up makes a single attempt after startup.
+- SIGTERM and Ctrl-C both trigger graceful shutdown with a bounded endpoint
+  close, so container stops do not hang on a wedged connection.
 
 ## Platform
 

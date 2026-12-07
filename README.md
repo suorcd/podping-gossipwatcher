@@ -206,6 +206,7 @@ for the full options list (`-h/--help`, `-v/-V/--version`).
 | `ISOLATION_MIN_UNIQUE_PEERS` | `--isolation-min-unique-peers` | `3` | Unique notification sources required per check; below this triggers a reconnect (`0` disables) |
 | `ARCHIVE_ENABLED` | `--archive-enabled` (alias `--archive`) | `false` | Archive notifications to SQLite |
 | `ARCHIVE_PATH` | `--archive-path` | `listener_archive.db` | SQLite archive location |
+| `ARCHIVE_RETENTION_DAYS` | `--archive-retention-days` | `0` | Delete archived notifications older than this many days at startup and every 6 hours (`0` disables) |
 | `CATCHUP_ENABLED` | `--catchup-enabled` (alias `--catchup`) | `false` | Fetch missed notifications from peer archives on join |
 | `SSE_ENABLED` | `--sse-enabled` (alias `--sse`) | `false` | Serve notifications as SSE |
 | `SSE_BIND_ADDR` | `--sse-bind-addr` | `0.0.0.0:8089` | SSE listen address (invalid values abort startup) |
@@ -235,10 +236,17 @@ may log `[MEMWATCH]` and restart itself without the container restarting.
 ### Catch-up and archive notes
 
 Archive storage and catch-up internals are owned by a separate workstream.
-Catch-up currently makes one attempt shortly after startup; it does not yet
-retry with backoff, so a slow startup can leave a gap until the next restart.
-`ARCHIVE_PATH` open failures log a warning and continue without an archive
-rather than aborting startup.
+Catch-up fetches bounded pages ordered by notification time (with a hard page
+cap) and makes one attempt shortly after startup; it does not yet retry with
+backoff, so a slow startup can leave a gap until the next restart. Archive-sync
+responses are paginated and size-capped, and concurrent sync serving is
+limited. `ARCHIVE_RETENTION_DAYS` (default `0`, disabled) deletes older archived
+rows at startup and every 6 hours. `ARCHIVE_PATH` open failures log a warning
+and continue without an archive rather than aborting startup.
+
+`SIGTERM` (Docker/Kubernetes/systemd) and Ctrl-C both trigger graceful
+shutdown; endpoint close is bounded so a stuck connection cannot hold the
+process open indefinitely.
 
 ## Releases
 
