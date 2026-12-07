@@ -2768,4 +2768,494 @@ mod tests {
         assert_eq!(choose_discriminator(s(""), s(""), s("p")), s("p"));
         assert_eq!(choose_discriminator(None, None, None), None);
     }
+
+    // --- security regression helpers -------------------------------------------------------------
+
+    fn temp_test_dir(label: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "podping-gossipwatcher-test-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            label
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn path_str(path: &std::path::Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn signed_notification(key: &SigningKey, seq: Option<u64>) -> GossipNotification {
+        let mut notif = GossipNotification {
+            version: "1.0".to_string(),
+            sender: hex::encode(key.verifying_key().to_bytes()),
+            timestamp: 1_700_000_000,
+            medium: "podcast".to_string(),
+            reason: "feed_update".to_string(),
+            iris: vec!["ipfs://example".to_string()],
+            seq,
+            signature: None,
+        };
+        let sig = key.sign(&notif.canonical_bytes());
+        notif.signature = Some(hex::encode(sig.to_bytes()));
+        notif
+    }
+
+    fn received_event(payload: Vec<u8>, delivered_from: iroh::EndpointId) -> Event {
+        Event::Received(iroh_gossip::api::Message {
+            content: bytes::Bytes::from(payload),
+            scope: iroh_gossip::proto::DeliveryScope::Neighbors,
+            delivered_from,
+        })
+    }
+
+    struct HealthSnapshot {
+        last_notification: u64,
+        notifications: u64,
+        sources: HashSet<String>,
+        peer_names: HashMap<String, PeerNameEntry>,
+    }
+
+    fn feed_event(
+        event: Event,
+        trusted: HashSet<String>,
+        allow_untrusted: bool,
+        peers_file: &str,
+        trusted_file: &str,
+    ) -> HealthSnapshot {
+        let my_node_id = iroh::SecretKey::from_bytes(&[42u8; 32]).public();
+        let trusted_publishers = Arc::new(RwLock::new(trusted));
+        let last = Arc::new(AtomicU64::new(0));
+        let count = Arc::new(AtomicU64::new(0));
+        let sources = Arc::new(Mutex::new(HashSet::new()));
+        let names = Arc::new(RwLock::new(HashMap::new()));
+        let neighbor_tx = Arc::new(Mutex::new(None));
+        let seqs = Arc::new(Mutex::new(HashMap::new()));
+        let sse: Option<tokio::sync::broadcast::Sender<String>> = None;
+        let db: Option<Arc<Mutex<archive::Archive>>> = None;
+
+        handle_event(
+            event,
+            peers_file,
+            &my_node_id,
+            &trusted_publishers,
+            trusted_file,
+            &last,
+            &db,
+            &neighbor_tx,
+            &names,
+            &sse,
+            &count,
+            &seqs,
+            &sources,
+            allow_untrusted,
+        );
+
+        let sources_snapshot = sources.lock().unwrap().clone();
+        let names_snapshot = names.read().unwrap().clone();
+        HealthSnapshot {
+            last_notification: last.load(Ordering::Relaxed),
+            notifications: count.load(Ordering::Relaxed),
+            sources: sources_snapshot,
+            peer_names: names_snapshot,
+        }
+    }
+
+    fn has_valid_sig(notif: &GossipNotification) -> bool {
+        notif.verify_signature() == Ok(true)
+    }
+
+    // --- #10: ed25519 signatures are mandatory --------------------------------------------------
+
+    #[test]
+    fn trusted_sender_with_valid_signature_is_authorized() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let notif = signed_notification(&key, None);
+        let trusted = HashSet::from([notif.sender.clone()]);
+        assert!(notification_is_authorized(&notif, &trusted, false).is_ok());
+        assert!(has_valid_sig(&notif));
+    }
+
+    #[test]
+    fn trusted_sender_with_missing_signature_is_rejected() {
+        let key = SigningKey::from_bytes(&[8u8; 32]);
+        let mut notif = signed_notification(&key, None);
+        notif.signature = None;
+        let trusted = HashSet::from([notif.sender.clone()]);
+        assert!(notification_is_authorized(&notif, &trusted, false).is_err());
+        assert!(notification_is_authorized(&notif, &trusted, true).is_err());
+    }
+
+    #[test]
+    fn trusted_sender_with_wrong_signature_is_rejected() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let attacker = SigningKey::from_bytes(&[10u8; 32]);
+        let mut notif = signed_notification(&key, None);
+        let forged_sig = attacker.sign(&notif.canonical_bytes());
+        notif.signature = Some(hex::encode(forged_sig.to_bytes()));
+        let trusted = HashSet::from([notif.sender.clone()]);
+        assert!(notification_is_authorized(&notif, &trusted, false).is_err());
+        assert!(notification_is_authorized(&notif, &trusted, true).is_err());
+    }
+
+    #[test]
+    fn untrusted_sender_with_valid_signature_is_only_accepted_with_allow_untrusted() {
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let notif = signed_notification(&key, None);
+        let trusted = HashSet::from([hex::encode([12u8; 32])]);
+        assert!(notification_is_authorized(&notif, &trusted, false).is_err());
+        assert!(notification_is_authorized(&notif, &trusted, true).is_ok());
+    }
+
+    #[test]
+    fn trust_matching_normalizes_sender_hex_case() {
+        let key = SigningKey::from_bytes(&[28u8; 32]);
+        let lower = signed_notification(&key, None);
+        let mut upper = lower.clone();
+        upper.sender = lower.sender.to_ascii_uppercase();
+        let sig = key.sign(&upper.canonical_bytes());
+        upper.signature = Some(hex::encode(sig.to_bytes()));
+
+        let trusted = HashSet::from([lower.sender.clone()]);
+        assert!(notification_is_authorized(&upper, &trusted, false).is_ok());
+    }
+
+    #[test]
+    fn catchup_payload_requires_signature_and_trust() {
+        let key = SigningKey::from_bytes(&[13u8; 32]);
+        let notif = signed_notification(&key, Some(7));
+        let payload = serde_json::to_vec(&notif).unwrap();
+        let trusted = HashSet::from([notif.sender.clone()]);
+
+        assert!(parse_authorized_notification(&payload, &trusted, false).is_some());
+
+        let mut unsigned = notif.clone();
+        unsigned.signature = None;
+        let unsigned_payload = serde_json::to_vec(&unsigned).unwrap();
+        assert!(parse_authorized_notification(&unsigned_payload, &trusted, false).is_none());
+        assert!(parse_authorized_notification(&unsigned_payload, &trusted, true).is_none());
+
+        let empty = HashSet::new();
+        assert!(parse_authorized_notification(&payload, &empty, false).is_none());
+        assert!(parse_authorized_notification(&payload, &empty, true).is_some());
+    }
+
+    // --- #11: fail-closed trust configuration ---------------------------------------------------
+
+    #[test]
+    fn missing_trust_file_fails_closed_unless_allow_untrusted() {
+        let dir = temp_test_dir("missing-trust");
+        let path = path_str(&dir.join("trusted.txt"));
+
+        assert!(load_trusted_publishers(&path).is_err());
+        assert!(resolve_trusted_publishers(&path, false).is_err());
+        assert!(resolve_trusted_publishers(&path, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_trust_path_fails_closed_unless_allow_untrusted() {
+        let dir = temp_test_dir("unreadable-trust");
+        let path = path_str(&dir); // a directory cannot be read as a file
+
+        assert!(load_trusted_publishers(&path).is_err());
+        assert!(resolve_trusted_publishers(&path, false).is_err());
+        assert!(resolve_trusted_publishers(&path, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_and_comment_only_trust_files_deny_everything_by_default() {
+        let dir = temp_test_dir("empty-trust");
+        let key = SigningKey::from_bytes(&[14u8; 32]);
+        let notif = signed_notification(&key, None);
+
+        for (name, contents) in [("empty.txt", ""), ("comments.txt", "# comment\n\n  # another\n")] {
+            let path = dir.join(name);
+            fs::write(&path, contents).unwrap();
+            let keys = load_trusted_publishers(&path_str(&path)).unwrap();
+            assert!(keys.is_empty());
+            assert!(notification_is_authorized(&notif, &keys, false).is_err());
+            assert!(notification_is_authorized(&notif, &keys, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn trust_file_normalises_uppercase_and_ignores_comments_and_blanks() {
+        let dir = temp_test_dir("valid-trust");
+        let path = dir.join("trusted.txt");
+        let upper = hex::encode([0xABu8; 32]).to_ascii_uppercase();
+        let lower = hex::encode([0xCDu8; 32]);
+        fs::write(&path, format!("# trusted\n\n{upper}\n  {lower}  \n")).unwrap();
+
+        let keys = load_trusted_publishers(&path_str(&path)).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&upper.to_ascii_lowercase()));
+        assert!(keys.contains(&lower));
+    }
+
+    #[test]
+    fn truncated_or_non_hex_trust_keys_are_rejected() {
+        let dir = temp_test_dir("bad-trust");
+        for (name, contents) in [
+            ("short.txt", "abcd\n".to_string()),
+            ("nonhex.txt", format!("{}x\n", "a".repeat(63))),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, contents).unwrap();
+            assert!(load_trusted_publishers(&path_str(&path)).is_err(), "{name} should fail");
+        }
+    }
+
+    #[test]
+    fn atomic_trust_rewrite_sorts_and_leaves_no_temp_file() {
+        let dir = temp_test_dir("atomic-trust");
+        let path = dir.join("trusted.txt");
+        fs::write(&path, "# old contents are replaced\n").unwrap();
+        let peers = HashSet::from([
+            "bb".repeat(32),
+            "aa".repeat(32),
+            "cc".repeat(32),
+        ]);
+
+        save_trusted_publishers(&path_str(&path), &peers).unwrap();
+
+        let contents = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            contents,
+            format!("{}\n{}\n{}\n", "aa".repeat(32), "bb".repeat(32), "cc".repeat(32))
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn atomic_trust_rewrite_failure_preserves_existing_target() {
+        let dir = temp_test_dir("atomic-failure");
+        let target = dir.join("trusted-dir");
+        fs::create_dir_all(&target).unwrap();
+
+        let result = save_trusted_publishers(&path_str(&target), &HashSet::from(["aa".repeat(32)]));
+        assert!(result.is_err());
+        assert!(target.is_dir());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+    }
+
+    // --- #13: remote display strings are sanitised ----------------------------------------------
+
+    #[test]
+    fn sanitizer_escapes_ansi_and_newlines() {
+        let out = sanitize_remote_display("evil\x1b[31m\nPODPING: forged\r");
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\n'));
+        assert!(!out.contains('\r'));
+        assert!(out.contains("\\u{1b}"));
+        assert!(out.contains("\\n"));
+    }
+
+    #[test]
+    fn sanitizer_caps_long_remote_strings() {
+        let out = sanitize_remote_display(&"A".repeat(REMOTE_DISPLAY_MAX_CHARS * 4));
+        assert_eq!(out.chars().count(), REMOTE_DISPLAY_MAX_CHARS);
+    }
+
+    #[test]
+    fn sender_prefix_is_char_safe_for_non_ascii_input() {
+        let out = sender_prefix("éééééééééé");
+        assert_eq!(out.chars().count(), 8);
+        assert!(!out.contains("\\u"));
+    }
+
+    #[test]
+    fn friendly_name_with_control_characters_is_escaped() {
+        let out = sanitize_friendly_name("node\x1b[2J\nname");
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\n'));
+        assert!(out.contains("\\u{1b}"));
+        assert!(out.contains("\\n"));
+    }
+
+    // --- #14: unauthenticated announce node IDs ------------------------------------------------
+
+    #[test]
+    fn announce_node_id_must_match_the_delivering_peer() {
+        let delivered = iroh::SecretKey::from_bytes(&[15u8; 32]).public();
+        let spoofed = iroh::SecretKey::from_bytes(&[16u8; 32]).public();
+
+        assert_eq!(
+            validated_announce_node_id(&delivered.to_string(), &delivered),
+            Some(delivered)
+        );
+        assert_eq!(validated_announce_node_id(&spoofed.to_string(), &delivered), None);
+        assert_eq!(validated_announce_node_id("not-a-node-id", &delivered), None);
+    }
+
+    #[test]
+    fn spoofed_peer_announce_is_not_persisted_or_added_to_peer_names() {
+        let dir = temp_test_dir("spoofed-announce");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let delivered = iroh::SecretKey::from_bytes(&[17u8; 32]).public();
+        let spoofed = iroh::SecretKey::from_bytes(&[18u8; 32]).public();
+        let payload = serde_json::json!({
+            "type": "peer_announce",
+            "node_id": spoofed.to_string(),
+            "version": "0.15.1",
+            "timestamp": 1,
+            "friendly_name": "evil\x1b[31m\nname"
+        });
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&payload).unwrap(), delivered),
+            HashSet::new(),
+            true,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert!(!Path::new(&peers_file).exists(), "announce must not write known peers");
+        assert!(snapshot.peer_names.is_empty(), "spoofed node ID entered peer_names");
+        assert_eq!(snapshot.notifications, 0);
+        assert_eq!(snapshot.last_notification, 0);
+    }
+
+    #[test]
+    fn direct_peer_announce_name_is_sanitized_and_kept_under_validated_id() {
+        let dir = temp_test_dir("direct-announce");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let delivered = iroh::SecretKey::from_bytes(&[19u8; 32]).public();
+        let payload = serde_json::json!({
+            "type": "peer_announce",
+            "node_id": delivered.to_string(),
+            "version": "0.15.1",
+            "timestamp": 1,
+            "friendly_name": "good\x1b[31m\nname"
+        });
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&payload).unwrap(), delivered),
+            HashSet::new(),
+            true,
+            &peers_file,
+            &trusted_file,
+        );
+
+        let entry = snapshot.peer_names.get(&delivered.to_string()).expect("direct announce should be named");
+        assert!(!entry.name.contains('\x1b'));
+        assert!(!entry.name.contains('\n'));
+    }
+
+    // --- #16: health counters only move for accepted notifications ------------------------------
+
+    #[test]
+    fn accepted_notification_updates_health_counters_and_source() {
+        let dir = temp_test_dir("accepted-health");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let signing = SigningKey::from_bytes(&[20u8; 32]);
+        let notif = signed_notification(&signing, Some(1));
+        let deliverer = iroh::SecretKey::from_bytes(&[21u8; 32]).public();
+        let trusted = HashSet::from([notif.sender.clone()]);
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&notif).unwrap(), deliverer),
+            trusted,
+            false,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert_eq!(snapshot.notifications, 1);
+        assert!(snapshot.last_notification > 0);
+        assert_eq!(snapshot.sources, HashSet::from([deliverer.to_string()]));
+    }
+
+    #[test]
+    fn forged_notification_does_not_move_health_counters() {
+        let dir = temp_test_dir("forged-health");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let trusted_key = SigningKey::from_bytes(&[22u8; 32]);
+        let attacker = SigningKey::from_bytes(&[23u8; 32]);
+        let mut forged = signed_notification(&trusted_key, Some(1));
+        let forged_sig = attacker.sign(&forged.canonical_bytes());
+        forged.signature = Some(hex::encode(forged_sig.to_bytes()));
+        let deliverer = iroh::SecretKey::from_bytes(&[24u8; 32]).public();
+        let trusted = HashSet::from([forged.sender.clone()]);
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&forged).unwrap(), deliverer),
+            trusted,
+            false,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert_eq!(snapshot.notifications, 0);
+        assert_eq!(snapshot.last_notification, 0);
+        assert!(snapshot.sources.is_empty());
+    }
+
+    #[test]
+    fn unsigned_trusted_notification_does_not_move_health_counters() {
+        let dir = temp_test_dir("unsigned-health");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let signing = SigningKey::from_bytes(&[25u8; 32]);
+        let mut unsigned = signed_notification(&signing, Some(1));
+        unsigned.signature = None;
+        let deliverer = iroh::SecretKey::from_bytes(&[26u8; 32]).public();
+        let trusted = HashSet::from([unsigned.sender.clone()]);
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&unsigned).unwrap(), deliverer),
+            trusted,
+            false,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert_eq!(snapshot.notifications, 0);
+        assert_eq!(snapshot.last_notification, 0);
+        assert!(snapshot.sources.is_empty());
+    }
+
+    #[test]
+    fn peer_announce_does_not_update_notification_counters_or_sources() {
+        let dir = temp_test_dir("announce-health");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let delivered = iroh::SecretKey::from_bytes(&[27u8; 32]).public();
+        let payload = serde_json::json!({
+            "type": "peer_announce",
+            "node_id": delivered.to_string(),
+            "version": "0.15.1",
+            "timestamp": 1
+        });
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&payload).unwrap(), delivered),
+            HashSet::new(),
+            true,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert_eq!(snapshot.notifications, 0);
+        assert_eq!(snapshot.last_notification, 0);
+        assert!(snapshot.sources.is_empty());
+    }
 }
