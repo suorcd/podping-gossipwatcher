@@ -35,6 +35,9 @@ cargo build --release --locked -p podping-gossipwatcher
   (`ed25519-dalek 3.0.0-pre.1` → `ed25519 3.0.0-rc.4`, `pkcs8 0.11.0-rc.11`,
   `spki 0.8.0-rc.4`). Never re-resolve.
 - `-p podping-gossipwatcher` is required because this is a workspace.
+- Keep `bytes` as a direct dependency even though the current binary only uses
+  it transitively: the security workstream's tests construct synthetic gossip
+  messages with `bytes::Bytes`. Removing it breaks that merge.
 
 Nix build (x86_64-linux only):
 

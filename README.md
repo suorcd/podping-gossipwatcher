@@ -35,7 +35,13 @@ that unsigned traffic will keep working.
   pubkey appears in it; a missing or empty file disables the sender filter and
   accepts any sender. Signature validity is reported but is **not yet a gate**
   for acceptance — do not treat the current build as a signature-enforcing
-  relay. The pending security PR will require valid signatures.
+  relay.
+- **Pending trust policy (#28).** The security workstream is changing this:
+  valid signatures become mandatory for acceptance, and the only opt-out is an
+  explicit `--allow-untrusted` / `ALLOW_UNTRUSTED` flag (default off). That
+  flag does not exist in this revision, so it will be documented as part of
+  the merged security change; once it lands, unsigned traffic is rejected
+  unless the operator deliberately sets it.
 - **Trust propagation.** `PeerEndorse` messages are signed by the sender's
   node key and are only acted on when the sender is already trusted. They can
   add publisher keys, which are persisted back to the trusted-publishers file.
@@ -203,6 +209,7 @@ for the full options list (`-h/--help`, `-v/-V/--version`).
 | `SSE_ENABLED` | `--sse-enabled` (alias `--sse`) | `false` | Serve notifications as SSE |
 | `SSE_BIND_ADDR` | `--sse-bind-addr` | `0.0.0.0:8089` | SSE listen address (invalid values abort startup) |
 | `SSE_BUFFER_SIZE` | `--sse-buffer-size` | `1000` | Replay-ring size, `1`–`10000` |
+| `ALLOW_UNTRUSTED` | `--allow-untrusted` | `false` | **Pending security PR #28:** explicit opt-out from mandatory signature enforcement. Not present in this revision |
 | `NODE_FRIENDLY_NAME` | `--node-friendly-name` | (unset) | Human-readable name shown to the rest of the swarm |
 | `TRACE_FD3` | `--trace-fd3` | (off) | Send tracing output to file descriptor 3 instead of stderr |
 | `GOSSIP_KEY_SEED` | (env only) | (unset) | Derive the node key deterministically from an operator secret instead of reading a key file |
