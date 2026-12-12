@@ -9,7 +9,7 @@ vendored fork is gone.
 
 ```
 Cargo.toml                      # workspace: members = ["podping-gossipwatcher"]
-podping-gossipwatcher/          # the binary (v0.15.1)
+podping-gossipwatcher/          # the binary (v0.16.0)
   src/main.rs                   # CLI, startup, gossip receive loop, reconnect/watchdogs
   src/archive.rs                # SQLite notification archive + archive-sync ALPN
   src/sse.rs                    # axum SSE server with bounded replay bus

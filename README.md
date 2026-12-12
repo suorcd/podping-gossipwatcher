@@ -253,7 +253,7 @@ process open indefinitely.
 Releases are tag-driven only:
 
 1. Bump `version` in `podping-gossipwatcher/Cargo.toml` and merge to `main`.
-2. Push a matching tag, e.g. `git tag v0.15.1 && git push origin v0.15.1`.
+2. Push a matching tag, e.g. `git tag v0.16.0 && git push origin v0.16.0`.
 3. The release workflow cross-builds `x86_64-unknown-linux-gnu`,
    `aarch64-unknown-linux-gnu`, and `armv7-unknown-linux-gnueabihf`, creates a
    GitHub release with `.tar.gz` and `.sha256` assets, and publishes a
