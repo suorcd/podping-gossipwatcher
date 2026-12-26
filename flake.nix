@@ -91,7 +91,24 @@
           packages = with pkgs; [
             cargo-watch
             rust-analyzer
+            # The shellHook below asks git for the repository's common
+            # directory; the shell does not assume git from the host.
+            git
           ];
+
+          # One Cargo target directory per repository, shared by every linked
+          # worktree: <main checkout>/.git/cargo-target. A new worktree then
+          # reuses the dependencies that are already built instead of
+          # compiling all of them again, while separate repositories keep
+          # separate directories and never wait on each other's lock. Left
+          # alone when the caller chose a directory, and skipped outside a
+          # git checkout.
+          shellHook = ''
+            if [ -z "''${CARGO_TARGET_DIR:-}" ] && common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+              CARGO_TARGET_DIR="$common/cargo-target"
+              export CARGO_TARGET_DIR
+            fi
+          '';
         };
       }
     );
